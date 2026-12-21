@@ -12,7 +12,7 @@ Built to push the RTX 5090 to its physical silicon limits across single-stream l
   - Hand-assembled native `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64` with XOR shared-memory swizzling, split-K and Blackwell Programmatic Dependent Launch (PDL). The `cp.async.cg` pipeline uses three stages for up to 16 rows and two for 17–32 rows. Full 16- and 32-row projections skip tail checks when K is divisible by 256.
   - Beats **NVIDIA `cuBLASLt 13.2` by 2.09×–4.62×** at `M ≤ 16` with `0.00000` max error, hitting **100.3% of empirical GDDR7 read bandwidth** on `ffn_gate_up`.
 - **Zero-Sync Single-Mega-Graph DFlash2 Loop (`src/dflash.rs`, `cuda/dflash2.cu`)**:
-  - The default uncached path runs `prep → DFlash2 5-layer draft → 52-layer target verify → GPU prefix accept → tap ingest` inside **one single CUDA Graph launch** (`15.00 ms/win`) with GPU-resident state, pinned host D2H buffers, zero draft/verify syncs, and zero H2D token roundtrips.
+  - The default uncached path runs `prep → DFlash2 5-layer draft → 52-layer target verify → GPU prefix accept → tap ingest` inside **one CUDA Graph launch** (13.4 ms per pass in the [fresh Mesh benchmark](#fresh-generation-with-verification-caching-disabled)) with GPU-resident state, pinned host D2H buffers, zero draft/verify syncs, and zero H2D token roundtrips.
 - **Native PTX 9.2 FP4→BF16 & Deep Kernel Fusion (`cuda/nvfp4_gemv.cu`, `cuda/quant_norm.cu`, `cuda/attention.cu`)**:
   - `cvt.rn.bf16x2.e2m1x2` + `BFMA2` GEMV (`85.3 tok/s` raw `M=1` short ctx, `80.5 tok/s` @ 2K — **91.5% of empirical GDDR7 roofline**).
   - Single-pass 13 KB shared-memory `residual_postnorm_to_nvfp4` with inline tap writes, fused split-KV `gqa_merge_gate_to_nvfp4`, stacked DFlash QKV/KV projections, native PTX `mma.sync.m16n8k16` drafter attention (`2.2×`), and 16-warp parallel `CandidateSelector` (`5.8×`).
@@ -29,39 +29,70 @@ Built to push the RTX 5090 to its physical silicon limits across single-stream l
 
 ### Fresh generation with verification caching disabled
 
-On December 21, 2026, one RTX 5090 averaged **408.9 tok/s** on the
-standard Mesh 1.0.4 benchmark with answer budgeting and exact greedy
-verification. The mean includes all 30 single-stream `decode-v1` trials
-on [this build](https://github.com/jbrower95/glimmer-rs-5090/commit/90272124ca441a8c95b2334a405fd8d3a5b4feb3).
-The 500 tok/s target remains open.
+On December 21, 2026, the [depth-limited tree build](https://github.com/jbrower95/glimmer-rs-5090/commit/1ee135a6db0062ec5a062a143a8ab4b7129ad63b)
+averaged **417.6 tok/s** on one RTX 5090. The **500 tok/s goal remains open**.
+This is the arithmetic mean of all 15 single-stream `decode-v1` samples
+from five consecutive standard Mesh 1.0.4 runs. Mesh displays each run's
+peak. The mean including prefill and transport was 366.5 tok/s.
 
-| Test order | Build | Trials | Mean tok/s | Peak tok/s | GSM8K per run |
-|---:|---|---:|---:|---:|---:|
-| 1 | Packed attention and full tiles | 15 | 405.2 | 416.1 | 15/16 |
-| 2 | Original kernels | 15 | 407.9 | 412.0 | 15/16 |
-| 3 | Packed attention and full tiles | 15 | 412.7 | 419.4 | 15/16 |
+| Build in test order | Trials | Mean tok/s | Peak tok/s | GSM8K per run |
+|---|---:|---:|---:|---:|
+| Packed attention and full tiles | 15 | 405.2 | 416.1 | 15/16 |
+| Original kernels | 15 | 407.9 | 412.0 | 15/16 |
+| Packed attention and full tiles | 15 | 412.7 | 419.4 | 15/16 |
+| Depth-limited tree | 15 | 417.6 | 420.3 | 15/16 |
 
-[New build trials](benchmarks/mesh-decode-fresh-2026-12-21.csv) · [Original kernel trials](benchmarks/mesh-decode-fresh-baseline-2026-12-21.csv) · [Baseline revision](https://github.com/jbrower95/glimmer-rs-5090/commit/3dffac7850dc6fb0598340ef07a7f2b50c550103)
+[Depth-limited trials](benchmarks/mesh-acceptance-2026-12-21.csv) · [Packed attention trials](benchmarks/mesh-decode-fresh-2026-12-21.csv) · [Original kernel trials](benchmarks/mesh-decode-fresh-baseline-2026-12-21.csv)
 
-Each set started with a server restart and included five full runs.
-The baseline used the same cache switch. An earlier uncached test
-averaged 410.2 tok/s. The difference between builds is small compared
-with trial-to-trial variation.
+Each set began with a service restart. Exact greedy verification and
+answer budgeting were enabled. Mesh repeats one prompt and ordinary prompt
+KV reuse was enabled. All trials generated 128 tokens, including reasoning
+and control tokens, with **zero verification-cache hits and zero retry
+windows**. All 16 math answers parsed in every run.
 
-Mesh repeats one prompt. Ordinary prompt KV reuse was enabled. Each
-request generated all 128 tokens with **zero verification cache hits and
-zero retry windows**. Each used five passes to reach the answer switch
-at token 66, followed by 17 answer passes. Counts include reasoning and
-control tokens. All 16 math answers parsed in every run.
+The [previous build](https://github.com/jbrower95/glimmer-rs-5090/commit/90272124ca441a8c95b2334a405fd8d3a5b4feb3)
+averaged 408.9 tok/s over its two sets. Both builds used five passes to
+reach the switch at token 66 and 17 answer passes. The timing difference
+on this prompt cannot be attributed to fewer verification passes.
 
-Pooled decode throughput on the new build was 408.8 tok/s. The mean
-including prefill and transport was 360.5 tok/s. Mesh displays the fastest
-trial in each run.
+#### Where speculation stops
 
-The server recorded a mean of 313.1 ms for 128 tokens. The answer
-handoff used 11.8 ms, leaving an average of 13.7 ms per pass. At that
-cost, a 256 ms decode budget for 500 tok/s would fit 17 passes. Keeping
-all 22 passes would require about 11.1 ms per pass.
+The switch adds six header tokens and the first answer token. The tree
+then generates the remaining 55 tokens. In each trial, eight answer passes
+ended because the target token was missing from the draft's top 16, eight
+because it was on the shortlist but absent from the selected branch,
+and one because the request reached its output limit.
+
+The server averaged 306.5 ms per request during decode, including 11.7 ms
+for the switch and 13.4 ms per pass. At that cost, 500 tok/s allows
+18 passes in 256 ms, including 13 after the switch.
+
+A separate diagnostic recorded draft coverage at every possible starting
+offset of one fixed answer segment. The [coverage data](benchmarks/mesh-answer-coverage-2026-12-21.csv)
+contains only offsets and lengths. A blank observed length marks a position
+inside a pass. Each maximum includes the target bonus token.
+Starting at the end with zero passes, take one plus the minimum pass count
+over all offsets reachable in one step. This gives an optimistic lower
+bound with perfect knowledge of the next tokens and no extra drafting cost.
+
+| Draft shortlist width | 16 | 32 | 64 | 128 | 256 |
+|---|---:|---:|---:|---:|---:|
+| Minimum answer passes on that sequence | 14 | 13 | 12 | 9 | 9 |
+
+With the current shortlist, even 14 answer passes plus the five earlier
+passes would give about 481 tok/s at the measured cost. These estimates
+apply only to the recorded sequence. Wider lists require more scoring,
+and a different tree can change the generated sequence.
+
+In a [separate paired check](benchmarks/tree-depth-2026-12-21.csv), 12
+prompts spanning prose, explanations and code ran with seven output limits
+from 64 to 160 tokens. Each build started with a fresh server and used the
+same request order. Limiting tree depth reduced total answer passes from
+1,211 to 1,204. Seven requests saved one pass each. The rest were unchanged
+in pass count. One of 84 messages differed. Each accepted edge must still
+match the target argmax, but different row layouts can change rounding.
+
+#### Reproduction
 
 To reproduce the fresh benchmark, start the server with the model path
 set as in [Serving Glimmer locally](#serving-glimmer-locally).
@@ -227,7 +258,10 @@ guard cells) so tree writes and KV compaction wrap cleanly across the 2,048-toke
 sliding window without colliding with live keys. Each row sees only its ancestors
 and itself, and sliding-window masking uses each node's true logical depth. The
 engine commits a single matching path plus the next prediction (at most 16 tokens
-per pass). Batches (`B >= 2`) and contexts above 32,768 tokens use linear drafts.
+per pass). Near the output limit, the tree reserves one token for that
+bonus and redirects deeper guesses to siblings. The minimum depth is two
+so the 16-wide shortlist can still fill 31 distinct edges. The server
+truncates output at the requested limit. Batches (`B >= 2`) and contexts above 32,768 tokens use linear drafts.
 
 The draft and multi-row target attention kernels store pairs of FP16
 accumulators directly in the split buffer. They widen them to FP32 at
@@ -240,6 +274,12 @@ with the same answer budget. Greedy wording can differ across the two
 attention layouts. Non-streaming chat replies include `timings.budget`
 when the switch occurs, with the window and token counts before the switch,
 transition time, header length and number of tree windows after the switch.
+Four counters partition those windows. `tree_output_limit` counts paths
+that fill the remaining token budget. For other paths, `tree_full_block`
+counts all 15 guesses matching, `tree_outside_shortlist` counts missing
+draft candidates, and `tree_pruned` counts shortlisted tokens missing
+from the verified parent's children. These describe GPU paths before
+the server applies stop tokens.
 
 When a prompt repeats, the server prefers to keep its KV prefix in a
 free slot. A different request sharing fewer than 256 tokens can use an
