@@ -132,7 +132,9 @@ __device__ __forceinline__ void mma_m16n8k64_nvfp4(
 //   SPLIT_K : false -> direct BF16 epilogue to Y_bf16
 //             true  -> write FP32 partial sums to workspace [split_k, M, N]
 // ----------------------------------------------------------------------------
-template <int BN, int M_TILES, bool SPLIT_K>
+// Full is reserved for complete activation tiles and 256-element K blocks.
+// Splits partition whole blocks, so even the final iteration has four K steps.
+template <int BN, int M_TILES, bool SPLIT_K, bool Full = false>
 __global__ void __launch_bounds__((BN / 16) * 32, (BN == 32) ? 5 : 3)
 nvfp4_m16_tc_gemm_kernel(
     const uint8_t* __restrict__ W_codes,
@@ -224,7 +226,7 @@ nvfp4_m16_tc_gemm_kernel(
         uint8_t* smem_W = smem.pipe.W[stage];
         uint8_t* smem_A = smem.pipe.A[stage];
 
-        if (n_kt >= 4) {
+        if (Full || n_kt >= 4) {
             // Fast path: full 128-byte (256-element) macro-tile (100% of iterations when K % 256 == 0)
             #pragma unroll
             for (int r_step = 0; r_step < BN; r_step += ROWS_PER_STEP) {
@@ -238,9 +240,10 @@ nvfp4_m16_tc_gemm_kernel(
                 const int r = r_step + row_tid;
                 if (r < A_ROWS) {
                     uint8_t* dst = smem_A + r * BK_BYTES + ((c16 ^ (r & 7)) << 4);
-                    const bool ok = (r < M);
+                    const bool ok = Full || (r < M);
                     const uint8_t* src = ok ? (A_codes + (size_t)r * k_bytes_total + k_byte) : A_codes;
-                    cp_async_cg_16_pred(dst, src, ok ? 16 : 0);
+                    if constexpr (Full) cp_async_cg_16(dst, src);
+                    else cp_async_cg_16_pred(dst, src, ok ? 16 : 0);
                 }
             }
         } else {
@@ -303,11 +306,11 @@ nvfp4_m16_tc_gemm_kernel(
 #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
             const size_t kt_off = (size_t)(kt_base + ks) << 9;
-            sA[ks] = ks < rem_kt ? __ldg(reinterpret_cast<const uint32_t*>(W_scales + w_sc_base + kt_off)) : 0;
+            sA[ks] = (Full || ks < rem_kt) ? __ldg(reinterpret_cast<const uint32_t*>(W_scales + w_sc_base + kt_off)) : 0;
 #pragma unroll
             for (int mt = 0; mt < M_TILES; ++mt) {
                 int row = gid + mt * 8;
-                sb[mt][ks] = (ks < rem_kt && row < M)
+                sb[mt][ks] = (Full || (ks < rem_kt && row < M))
                     ? __ldg(reinterpret_cast<const uint32_t*>(A_scales + kt_off + (row << 4))) : 0;
             }
         }
@@ -330,7 +333,7 @@ nvfp4_m16_tc_gemm_kernel(
 
 #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
-            if (ks >= n_steps) break;
+            if (!Full && ks >= n_steps) break;
             uint32_t a0, a1, a2, a3;
             const int w_c16 = (ks << 1) + ldm_w_c16_lo;
             ldmatrix_x4(a0, a1, a2, a3,
@@ -507,7 +510,7 @@ int choose_split_k(int N, int K, int bn) {
     return (sk < 1) ? 1 : sk;
 }
 
-template <int BN, int M_TILES>
+template <int BN, int M_TILES, bool Full = false>
 int launch_m16_tc_impl(
     int M, int N, int K,
     const uint8_t* W_codes, const uint8_t* W_scales,
@@ -528,7 +531,7 @@ int launch_m16_tc_impl(
     pdl_attr[0].val.programmaticStreamSerializationAllowed = 1;
 
     if (split_k == 1) {
-        nvfp4_m16_tc_gemm_kernel<BN, M_TILES, false><<<n_tiles, THREADS, 0, stream>>>(
+        nvfp4_m16_tc_gemm_kernel<BN, M_TILES, false, Full><<<n_tiles, THREADS, 0, stream>>>(
             W_codes, W_scales, A_codes, A_scales, Y_bf16, nullptr,
             M, N, K, 1, alpha, d_alpha, beta
         );
@@ -537,7 +540,7 @@ int launch_m16_tc_impl(
         int rc = g_m16_ws.ensure(need, stream);
         if (rc != 0) return rc;
 
-        nvfp4_m16_tc_gemm_kernel<BN, M_TILES, true><<<dim3(n_tiles, split_k, 1), THREADS, 0, stream>>>(
+        nvfp4_m16_tc_gemm_kernel<BN, M_TILES, true, Full><<<dim3(n_tiles, split_k, 1), THREADS, 0, stream>>>(
             W_codes, W_scales, A_codes, A_scales, Y_bf16, g_m16_ws.buf,
             M, N, K, split_k, alpha, d_alpha, beta
         );
@@ -592,6 +595,14 @@ int glimmer_nvfp4_m16_tc_gemm_ex(
     const auto* As = reinterpret_cast<const uint8_t*>(A_scales);
     auto* Y = reinterpret_cast<__nv_bfloat16*>(Y_bf16);
 
+    if (bn == 64 && (K & 255) == 0) {
+        if (M == 32) {
+            return launch_m16_tc_impl<64, 4, true>(M, N, K, Wc, Ws, Ac, As, Y, alpha, d_alpha, beta, split_k, stream);
+        }
+        if (M == 16) {
+            return launch_m16_tc_impl<64, 2, true>(M, N, K, Wc, Ws, Ac, As, Y, alpha, d_alpha, beta, split_k, stream);
+        }
+    }
     if (bn == 64) {
         if (M <= 8) {
             return launch_m16_tc_impl<64, 1>(M, N, K, Wc, Ws, Ac, As, Y, alpha, d_alpha, beta, split_k, stream);
