@@ -23,7 +23,23 @@ class VerificationCacheTest(unittest.TestCase):
         self.assertTrue(result["choices"][0]["message"]["content"].strip())
         return (result["choices"], result["usage"]), t
 
+    def test_server_override(self):
+        status = request("/v1/status")
+        if status["verification_cache"]:
+            self.skipTest("requires --no-verification-cache")
+        self.assertTrue(status["reserve_answer"])
+        self.generate(cache=False)
+        reference, _ = self.generate(cache=False)
+        for _ in range(2):
+            reply, timing = self.generate(cache=True)
+            self.assertEqual(reply, reference)
+            self.assertGreater(timing["decode_windows"], 0)
+            self.assertEqual(timing["checkpoint_hits"], 0)
+            self.assertEqual(timing["budget"]["retry_windows"], 0)
+
     def test_repeated_and_diverging_verification(self):
+        if not request("/v1/status")["verification_cache"]:
+            self.skipTest("requires verification caching")
         # Compare on the same KV prefix. The first prefill can have different
         # numerical rounding than the single-token prefill on a slot hit.
         self.generate(cache=False)
@@ -52,6 +68,8 @@ class VerificationCacheTest(unittest.TestCase):
         self.assertEqual(t["checkpoint_hits"], 0)
 
     def test_trace_limit(self):
+        if not request("/v1/status")["verification_cache"]:
+            self.skipTest("requires verification caching")
         self.generate(512, subject="schooner", cache=False)
         reference, _ = self.generate(512, subject="schooner", cache=False)
         self.generate(512, subject="schooner")

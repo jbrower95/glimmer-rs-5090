@@ -35,6 +35,7 @@ pub struct ServerConfig {
     pub slots: usize,
     pub slot_global_ctx: usize,
     pub reserve_answer: bool,
+    pub verification_cache: bool,
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
@@ -584,8 +585,10 @@ fn engine_worker_loop(
                 let prompt_n = delta.len();
                 let parser = GlimmerParser::new(&req.tools);
                 let detok = StreamDetokenizer::new(&tok, req.parse_chat);
-                let checkpoint_enabled =
-                    req.verification_cache && slots[base_slot].hot_prefix > 0 && !req.retry_draft;
+                let checkpoint_enabled = cfg.verification_cache
+                    && req.verification_cache
+                    && slots[base_slot].hot_prefix > 0
+                    && !req.retry_draft;
                 let mut act = ActiveReq {
                     req,
                     base_slot,
@@ -980,6 +983,8 @@ async fn handle_status(State(st): State<Arc<AppState>>) -> Json<JsonValue> {
     Json(json!({
         "service": "glimmer-rs",
         "model": MODEL_ID,
+        "verification_cache": st.cfg.verification_cache,
+        "reserve_answer": st.cfg.reserve_answer,
         "loaded": loaded,
         "loading": loading,
         "load": null,
