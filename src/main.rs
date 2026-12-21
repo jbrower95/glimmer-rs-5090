@@ -1,5 +1,6 @@
 mod basalt_loader;
 mod chat;
+mod checkpoint;
 mod cuda_ffi;
 mod dflash;
 mod engine;

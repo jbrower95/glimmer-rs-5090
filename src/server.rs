@@ -60,6 +60,7 @@ pub struct GenTimings {
     pub budget: Option<BudgetTiming>,
     pub draft_n: usize,
     pub draft_n_accepted: usize,
+    pub checkpoint_hits: usize,
 }
 
 impl GenTimings {
@@ -91,6 +92,7 @@ impl GenTimings {
             "decode_window_tokens": self.predicted_n,
             "draft_n": self.draft_n,
             "draft_n_accepted": self.draft_n_accepted,
+            "checkpoint_hits": self.checkpoint_hits,
         })
     }
 }
@@ -114,6 +116,7 @@ struct GenRequest {
     parse_chat: bool,
     answer_tree: bool,
     retry_draft: bool,
+    verification_cache: bool,
     tx: mpsc::UnboundedSender<StreamMsg>,
 }
 
@@ -183,6 +186,8 @@ struct ActiveReq {
     retry_tokens: Vec<i32>,
     draft_offered: usize,
     draft_accepted: usize,
+    checkpoint_hits: usize,
+    checkpoint_enabled: bool,
     detok: StreamDetokenizer,
     parser: GlimmerParser,
     raw_accum: String,
@@ -312,6 +317,7 @@ impl ActiveReq {
             budget: self.budget,
             draft_n: self.draft_offered,
             draft_n_accepted: self.draft_accepted,
+            checkpoint_hits: self.checkpoint_hits,
         };
         let _ = self.req.tx.send(StreamMsg::Done {
             finish_reason: final_reason.clone(),
@@ -578,6 +584,8 @@ fn engine_worker_loop(
                 let prompt_n = delta.len();
                 let parser = GlimmerParser::new(&req.tools);
                 let detok = StreamDetokenizer::new(&tok, req.parse_chat);
+                let checkpoint_enabled =
+                    req.verification_cache && slots[base_slot].hot_prefix > 0 && !req.retry_draft;
                 let mut act = ActiveReq {
                     req,
                     base_slot,
@@ -594,6 +602,8 @@ fn engine_worker_loop(
                     retry_tokens,
                     draft_offered: 0,
                     draft_accepted: 0,
+                    checkpoint_hits: 0,
+                    checkpoint_enabled,
                     detok,
                     parser,
                     raw_accum: String::new(),
@@ -661,7 +671,17 @@ fn engine_worker_loop(
             DFLASH_BLOCK
         };
         let max_kv_len = max_pos + rows;
-        let committed_batch = df.step_mega_batch(
+        // A cache trace must always begin at the first window. Stay on
+        // the regular graph once a request joins a batch or leaves the ring.
+        if !matches!(proposal, Proposal::Tree) || max_kv_len > crate::engine::SLIDING_WINDOW {
+            for a in &mut active {
+                a.checkpoint_enabled = false;
+            }
+        }
+        let checkpoint_window = (active[0].checkpoint_enabled
+            && active[0].windows < crate::checkpoint::WINDOWS)
+            .then_some(active[0].windows);
+        let (committed_batch, checkpoint_hit) = df.step_mega_batch(
             eng,
             &seq_ids,
             &anchors,
@@ -671,7 +691,11 @@ fn engine_worker_loop(
             PrecisionMode::FullW4A4,
             true,
             proposal,
+            checkpoint_window,
         );
+        if checkpoint_hit {
+            active[0].checkpoint_hits += 1;
+        }
         active_set_dirty = false;
 
         let mut any_finished = false;
@@ -770,6 +794,7 @@ fn engine_worker_loop(
                         budget: done.budget,
                         draft_n: done.draft_offered,
                         draft_n_accepted: done.draft_accepted,
+                        checkpoint_hits: done.checkpoint_hits,
                     };
                     let mut tj = t.to_json();
                     if let Some(obj) = tj.as_object_mut() {
@@ -1310,6 +1335,10 @@ async fn handle_chat_completions(
         stop_strings,
         tools,
         parse_chat: true,
+        verification_cache: req
+            .get("verification_cache")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(true),
         retry_draft: req
             .get("retry_draft")
             .and_then(JsonValue::as_bool)
@@ -1594,6 +1623,7 @@ async fn handle_completions(
             parse_chat: false,
             answer_tree: false,
             retry_draft: false,
+            verification_cache: false,
             tx,
         }))
         .is_err()
@@ -1854,6 +1884,10 @@ async fn handle_anthropic_messages(
             stop_strings,
             tools,
             parse_chat: true,
+            verification_cache: req
+                .get("verification_cache")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(true),
             retry_draft: req
                 .get("retry_draft")
                 .and_then(JsonValue::as_bool)

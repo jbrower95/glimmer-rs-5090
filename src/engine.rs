@@ -6,6 +6,7 @@ use std::ffi::c_void;
 use std::time::Instant;
 
 pub const N_LAYERS: usize = 52;
+pub const TAP_LAYERS: [usize; 5] = [1, 13, 25, 37, 49];
 pub const HIDDEN: usize = 6656;
 pub const FFN: usize = 19968;
 pub const VOCAB: usize = 202048;
@@ -413,43 +414,61 @@ impl GlimmerEngine {
         prec: PrecisionMode,
         capture_taps: bool,
     ) {
+        self.forward_range(m, is_prefill_single, seq_single, pos0_single, batch_size,
+                           splits_global, splits_sliding, prec, capture_taps, 0..N_LAYERS);
+    }
+
+    fn forward_range(
+        &self,
+        m: usize,
+        is_prefill_single: bool,
+        seq_single: usize,
+        pos0_single: usize,
+        batch_size: usize,
+        splits_global: usize,
+        splits_sliding: usize,
+        prec: PrecisionMode,
+        capture_taps: bool,
+        layers: std::ops::Range<usize>,
+    ) {
         let use_attn_w4a4 = prec == PrecisionMode::FullW4A4;
         let use_mlp_w4a4 = prec == PrecisionMode::FullW4A4 || prec == PrecisionMode::HybridMlpFp4;
         let kv_int8 = if self.kv_is_int8 { 1 } else { 0 };
-        const TAP_LAYERS: [usize; 5] = [1, 13, 25, 37, 49];
         const ATTN_ACT_SCALE: f32 = 0.02;
         let m_pad = unsafe { glimmer_nvfp4_padded_m(m as i32) };
 
-        // Initial layer 0 pre-attention norm (and quantize to NVFP4 if FullW4A4)
-        unsafe {
-            glimmer_rmsnorm_bf16(
-                self.d_h.ptr,
-                self.layers[0].attn_norm.ptr,
-                self.d_normed.ptr,
-                m as i32,
-                HIDDEN as i32,
-                RMS_EPS,
-                1,
-                self.stream,
-            );
-            if use_attn_w4a4 {
-                glimmer_quantize_bf16_to_nvfp4(
+        // Later ranges resume with the packed input from the preceding fused norm.
+        if layers.start == 0 {
+            unsafe {
+                glimmer_rmsnorm_bf16(
+                    self.d_h.ptr,
+                    self.layers[0].attn_norm.ptr,
                     self.d_normed.ptr,
-                    self.d_act_codes.ptr,
-                    self.d_act_scales.ptr,
                     m as i32,
-                    m_pad,
                     HIDDEN as i32,
-                    ATTN_ACT_SCALE,
-                    self.layers[0].attn_qgkv.scale,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
+                    RMS_EPS,
+                    1,
                     self.stream,
                 );
+                if use_attn_w4a4 {
+                    glimmer_quantize_bf16_to_nvfp4(
+                        self.d_normed.ptr,
+                        self.d_act_codes.ptr,
+                        self.d_act_scales.ptr,
+                        m as i32,
+                        m_pad,
+                        HIDDEN as i32,
+                        ATTN_ACT_SCALE,
+                        self.layers[0].attn_qgkv.scale,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        self.stream,
+                    );
+                }
             }
         }
 
-        for l in 0..N_LAYERS {
+        for l in layers {
             let lw = &self.layers[l];
             let kv = &self.kv_layers[l];
             let is_global = (l & 3) == 3;
@@ -895,20 +914,37 @@ impl GlimmerEngine {
         prec: PrecisionMode,
         capture_taps: bool,
     ) {
-        unsafe {
-            glimmer_embed_lookup_rmsnorm(
-                self.d_token_ids.ptr as *const i32,
-                self.token_embd.codes_ptr(),
-                self.token_embd.scales_ptr(),
-                self.d_h.ptr,
-                total_m as i32,
-                HIDDEN as i32,
-                self.token_embd.scale,
-                RMS_EPS,
-                self.stream,
-            );
+        self.decode_range(total_m, batch_size, sg, ss, prec, capture_taps, 0..N_LAYERS);
+    }
+
+    pub fn decode_range(
+        &self,
+        total_m: usize,
+        batch_size: usize,
+        sg: usize,
+        ss: usize,
+        prec: PrecisionMode,
+        capture_taps: bool,
+        layers: std::ops::Range<usize>,
+    ) {
+        if layers.start == 0 {
+            unsafe {
+                glimmer_embed_lookup_rmsnorm(
+                    self.d_token_ids.ptr as *const i32,
+                    self.token_embd.codes_ptr(),
+                    self.token_embd.scales_ptr(),
+                    self.d_h.ptr,
+                    total_m as i32,
+                    HIDDEN as i32,
+                    self.token_embd.scale,
+                    RMS_EPS,
+                    self.stream,
+                );
+            }
         }
-        self.forward_layers_ex(total_m, false, 0, 0, batch_size, sg, ss, prec, capture_taps);
+        let finish = layers.end == N_LAYERS;
+        self.forward_range(total_m, false, 0, 0, batch_size, sg, ss, prec, capture_taps, layers);
+        if !finish { return; }
         let use_head_w4a4 = prec == PrecisionMode::FullW4A4 && total_m >= 8;
         if use_head_w4a4 {
             const HEAD_ACT_SCALE: f32 = 0.02;

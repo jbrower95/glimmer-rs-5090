@@ -945,6 +945,55 @@ __global__ void answer_tree_promote(
     }
 }
 
+// One warp copies the two INT8 planes and their per-head scales. Only
+// used before ring wrap. A non-null mismatch flag requests bytewise
+// comparison with the old snapshot before refreshing it.
+struct CheckpointCell {
+    uint4 kv[32];
+    uint64_t ks, vs;
+};
+static_assert(sizeof(CheckpointCell) == 528);
+
+__global__ void checkpoint_kv_kernel(const KvPlanes* layers, int seq, int start,
+                                     CheckpointCell* cells, bool restore, int* mismatch) {
+    const KvPlanes layer = layers[blockIdx.y];
+    const int lane = threadIdx.x;
+    const size_t pos = size_t(seq) * layer.cap + start + blockIdx.x;
+    auto& cell = cells[blockIdx.x * gridDim.y + blockIdx.y];
+    auto& live = (lane < 16 ? layer.k : layer.v)[pos * 16 + lane % 16];
+    if (restore) {
+        live = cell.kv[lane];
+        if (!lane) {
+            layer.ks[pos] = cell.ks;
+            layer.vs[pos] = cell.vs;
+        }
+        return;
+    }
+    const uint4 v = live;
+    bool different = false;
+    if (mismatch) {
+        const uint4 prev = cell.kv[lane];
+        different = v.x != prev.x || v.y != prev.y || v.z != prev.z || v.w != prev.w;
+    }
+    cell.kv[lane] = v;
+    if (!lane) {
+        const uint64_t ks = layer.ks[pos], vs = layer.vs[pos];
+        different |= mismatch && (cell.ks != ks || cell.vs != vs);
+        cell.ks = ks;
+        cell.vs = vs;
+    }
+    if (__any_sync(0xffffffffu, different) && !lane) atomicExch(mismatch, 1);
+}
+
+extern "C" int glimmer_checkpoint_kv(const KvPlanes* layers, int n, int seq, int start,
+                                     int rows, CheckpointCell* cells, int restore,
+                                     int* mismatch, cudaStream_t stream) {
+    checkpoint_kv_kernel<<<dim3(rows, n), 32, 0, stream>>>(
+        layers, seq, start, cells, restore != 0, mismatch);
+    return cudaGetLastError();
+}
+
+
 extern "C" {
 
 int glimmer_bf16_add_inplace(void* dst, const void* src, size_t n, cudaStream_t stream) {

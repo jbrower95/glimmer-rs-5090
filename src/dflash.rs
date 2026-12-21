@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 use crate::basalt_loader::BasaltMmap;
+use crate::checkpoint::{self, Checkpoints};
 use crate::cuda_ffi::*;
 use crate::engine::{GlimmerEngine, Nvfp4Matrix, PrecisionMode, FFN, HIDDEN, RMS_EPS, ROPE_THETA, VOCAB, VOCAB_PAD};
 use std::ffi::c_void;
@@ -50,7 +51,11 @@ pub struct DFlashLayerWeights {
     pub ffn_down: Nvfp4Matrix,    // [6656, 19968]
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Stage { Full, Draft, Early, Finish }
+
 pub struct DFlashDrafter {
+    checkpoints: Option<Checkpoints>,
     // The graph holds pointers to this engine's INT8 KV planes.
     tree_kv: Option<DevBuf>,
     pub fc: Vec<Nvfp4Matrix>, // 5 x [6656, 6656]
@@ -116,7 +121,7 @@ pub struct DFlashDrafter {
     // Captured CUDA Graphs for zero-overhead DFlash2 draft, ingest, AND unified Single-Mega-Graph!
     pub draft_graphs: std::collections::HashMap<(usize, bool), CudaGraphExec>,
     pub ingest_graphs: std::collections::HashMap<(usize, bool), CudaGraphExec>,
-    pub mega_graphs: std::collections::HashMap<(usize, usize, usize, u8), CudaGraphExec>,
+    mega_graphs: std::collections::HashMap<(usize, usize, usize, u8, Stage), CudaGraphExec>,
 }
 
 impl DFlashDrafter {
@@ -284,6 +289,7 @@ impl DFlashDrafter {
             d_aux_scales: DevBuf::alloc(max_b16_pad * (HIDDEN / 16)),
             draft_graphs: std::collections::HashMap::new(),
             ingest_graphs: std::collections::HashMap::new(),
+            checkpoints: None,
             mega_graphs: std::collections::HashMap::new(),
         };
         let (free1, _) = vram_info_gb();
@@ -928,6 +934,19 @@ impl DFlashDrafter {
         draft_w4a4: bool,
         proposal: Proposal,
     ) {
+        self.run_stage(eng, b, max_kv_len, verify_prec, draft_w4a4, proposal, Stage::Full);
+    }
+
+    fn run_stage(
+        &mut self,
+        eng: &GlimmerEngine,
+        b: usize,
+        max_kv_len: usize,
+        verify_prec: PrecisionMode,
+        draft_w4a4: bool,
+        proposal: Proposal,
+        stage: Stage,
+    ) {
         // The graph reads the same input buffer on each launch. Stage new
         // guesses on its stream *before* launch, never during capture.
         let tree = matches!(proposal, Proposal::Tree);
@@ -971,7 +990,7 @@ impl DFlashDrafter {
             PrecisionMode::HybridMlpFp4 => 1u8,
             PrecisionMode::FullW4A4 => 2u8,
         }) | (if draft_w4a4 { 16u8 } else { 0u8 }) | ((tree as u8) << 5) | ((retry as u8) << 6);
-        let key = (b, sg, ss, prec_id);
+        let key = (b, sg, ss, prec_id, stage);
 
         if let Some(&exec) = self.mega_graphs.get(&key) {
             cuda_check(unsafe { cudaGraphLaunch(exec, eng.stream) }, "megaGraphLaunch");
@@ -979,28 +998,39 @@ impl DFlashDrafter {
         }
 
         let run_body = |this: &Self| {
-            unsafe {
-                glimmer_dflash_mega_prep(
-                    this.d_block_seq_ids.ptr as *const i32,
-                    this.d_anchors.ptr as *const i32,
-                    this.d_block_ctx_lens.ptr as *const i32,
-                    this.d_block_tokens.ptr as *mut i32,
-                    this.d_block_pos.ptr as *mut i32,
-                    eng.d_seq_ids.ptr as *mut i32,
-                    eng.d_positions.ptr as *mut i32,
-                    eng.d_batch_seq_ids.ptr as *mut i32,
-                    eng.d_batch_q_offs.ptr as *mut i32,
-                    eng.d_batch_q_lens.ptr as *mut i32,
-                    eng.d_batch_q_pos0.ptr as *mut i32,
-                    b as i32,
-                    tree as i32,
-                    eng.stream,
-                );
+            if matches!(stage, Stage::Full | Stage::Draft) {
+                unsafe {
+                    glimmer_dflash_mega_prep(
+                        this.d_block_seq_ids.ptr as *const i32,
+                        this.d_anchors.ptr as *const i32,
+                        this.d_block_ctx_lens.ptr as *const i32,
+                        this.d_block_tokens.ptr as *mut i32,
+                        this.d_block_pos.ptr as *mut i32,
+                        eng.d_seq_ids.ptr as *mut i32,
+                        eng.d_positions.ptr as *mut i32,
+                        eng.d_batch_seq_ids.ptr as *mut i32,
+                        eng.d_batch_q_offs.ptr as *mut i32,
+                        eng.d_batch_q_lens.ptr as *mut i32,
+                        eng.d_batch_q_pos0.ptr as *mut i32,
+                        b as i32,
+                        tree as i32,
+                        eng.stream,
+                    );
+                }
+                if !retry {
+                    this.draft_blocks_body_into(eng, b, draft_w4a4, eng.d_token_ids.ptr as *mut i32, tree);
+                }
             }
-            if !retry {
-                this.draft_blocks_body_into(eng, b, draft_w4a4, eng.d_token_ids.ptr as *mut i32, tree);
+            match stage {
+                Stage::Full => eng.run_decode_body(total_m, b, sg, ss, verify_prec, true),
+                Stage::Draft => return,
+                Stage::Early => {
+                    eng.decode_range(total_m, b, sg, ss, verify_prec, true, 0..checkpoint::LAYERS);
+                    return;
+                }
+                Stage::Finish => eng.decode_range(total_m, b, sg, ss, verify_prec, true,
+                    checkpoint::LAYERS..crate::engine::N_LAYERS),
             }
-            eng.run_decode_body(total_m, b, sg, ss, verify_prec, true);
 
             // DUAL-STREAM OVERLAPPED TAP PROJECTION (Experiment 12):
             // Tested on RTX 5090: target L50-51 + lm_head is already 100% GDDR7-BW saturated,
@@ -1307,7 +1337,8 @@ impl DFlashDrafter {
         verify_prec: PrecisionMode,
         draft_w4a4: bool,
         proposal: Proposal,
-    ) -> Vec<Vec<i32>> {
+        checkpoint_window: Option<usize>,
+    ) -> (Vec<Vec<i32>>, bool) {
         let b = seq_ids.len();
         assert!(b >= 1 && b <= self.max_batch);
         if seed_state {
@@ -1318,7 +1349,25 @@ impl DFlashDrafter {
         if let Proposal::Retry(ref rows) = proposal {
             assert_eq!(anchors, &[rows[0]]);
         }
-        self.run_mega_window(eng, b, max_kv_len, verify_prec, draft_w4a4, proposal);
+        // The normal path stays a single graph. Only matching short
+        // prefixes need a decision between drafting and verification.
+        let mut hit = false;
+        if checkpoint_window == Some(0) && self.checkpoints.is_none() {
+            self.checkpoints = Checkpoints::try_new();
+        }
+        if let Some(window) = checkpoint_window.filter(|_| self.checkpoints.is_some()) {
+            assert!(b == 1 && matches!(proposal, Proposal::Tree) && verify_prec == PrecisionMode::FullW4A4);
+            self.run_stage(eng, b, max_kv_len, verify_prec, draft_w4a4, proposal, Stage::Draft);
+            hit = self.checkpoints.as_mut().unwrap().lookup(
+                eng, self.tree_kv.as_ref().unwrap(), seq_ids[0] as usize, window, ctx_lens[0] as usize);
+            if !hit {
+                self.run_stage(eng, b, max_kv_len, verify_prec, draft_w4a4, proposal, Stage::Early);
+            }
+            self.checkpoints.as_ref().unwrap().transfer(eng, self.tree_kv.as_ref().unwrap(), window, hit);
+            self.run_stage(eng, b, max_kv_len, verify_prec, draft_w4a4, proposal, Stage::Finish);
+        } else {
+            self.run_mega_window(eng, b, max_kv_len, verify_prec, draft_w4a4, proposal);
+        }
         unsafe {
             cuda_check(
                 cudaMemcpyAsync(
@@ -1351,7 +1400,7 @@ impl DFlashDrafter {
             }
             out.push(toks);
         }
-        out
+        (out, hit)
     }
 
     /// Run a full single-sequence speculative generation with DFlash2 (fully CUDA-Graphed!).
@@ -1624,6 +1673,10 @@ impl DFlashDrafter {
 impl Drop for DFlashDrafter {
     fn drop(&mut self) {
         unsafe {
+            for &exec in self.mega_graphs.values()
+                .chain(self.draft_graphs.values()).chain(self.ingest_graphs.values()) {
+                cudaGraphExecDestroy(exec);
+            }
             if !self.h_commit_counts.is_null() {
                 cudaFreeHost(self.h_commit_counts as *mut c_void);
             }

@@ -153,6 +153,31 @@ For short prefills of up to 256 rows, the attention output projection
 prefers a single cuBLASLt reduction when available. This limits rounding
 differences between runs that can affect which guesses the target accepts.
 
+### Verification cache for repeated prefixes
+
+The first request runs the normal graph. When a prompt repeats in the same
+slot, the engine can record intermediate activations after layer 38 of 52.
+A later request still runs DFlash and generates its own candidate tree.
+For each window, the engine compares the position, candidate IDs, ancestor
+masks and the exact earlier-layer KV bytes (including scales). It checks
+the entire prefilled prefix on the first window and newly committed cells
+thereafter. A mismatch discards that window and all later checkpoints.
+
+On a hit, the engine restores the residual, packed input, hidden-state taps
+and speculative KV cells. The final 14 layers, vocabulary head, acceptance
+and KV promotion run normally. The cache holds no output scores or finished
+answers. It stores one trace of up to 64 windows, consumes about 192 MiB
+of GPU memory on demand, and is freed on unload. It falls back to the
+normal graph for batches, linear drafts, retries, low memory during
+allocation and contexts beyond the first 2,048 tokens.
+
+`timings.checkpoint_hits` counts reused windows. Set
+`"verification_cache": false` to bypass recording and reuse for a request.
+Mesh repeats its speed prompt. Report fresh and warm rates separately
+when interpreting its average, since different prompts usually see no hits.
+
+### Optional retry drafts
+
 For repeated chat requests, set `"retry_draft": true` on both the first
 request and its retry. This is off by default. After a forced answer
 transition, a matching slot can suggest blocks of 15 tokens from the
@@ -161,14 +186,16 @@ the prompt, reasoning, control tokens and answer so far. The target
 runs on every block and stops accepting guesses at the first mismatch.
 Normal speculation resumes on divergence or when fewer than 15 guesses
 remain. As with other changes in attention layout, the wording may vary.
-No extra history survives a request beyond the existing slot cache.
+This mode uses the existing slot history and bypasses verification checkpoints.
 
 `timings.budget.retry_windows` counts these verification passes and
 `retry_accepted` counts their accepted guesses, excluding bonus tokens.
-Leave retries disabled when measuring fresh generation.
+Keep retries disabled and check for zero checkpoint hits when measuring fresh generation.
 
 On an idle server started as above, run `python3 tests/answer_budget.py` to
-check short and long contexts. The separate CUDA test checks embeddings,
+check short and long contexts. Run `python3 tests/verification_cache.py`
+to compare complete responses with caching on and off, including a budget
+change and a continuation past the trace limit. The CUDA test checks embeddings,
 attention masks, branch selection, acceptance and cache updates without
 loading weights.
 

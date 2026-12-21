@@ -200,6 +200,38 @@ int main() {
             }
         }
     }
+    // Checkpoint roundtrip at a nonzero offset and slot. A single changed
+    // byte in either plane or scale must invalidate a previously exact key.
+    auto saved = buffer<CheckpointCell>(rows);
+    auto changed = buffer<int>(1);
+    auto snapshot = [&](bool restore, int* mismatch) {
+        assert(glimmer_checkpoint_kv(layers, 1, 1, 2016, rows, saved, restore, mismatch, nullptr) == 0);
+        assert(cudaDeviceSynchronize() == cudaSuccess);
+    };
+    auto live = cap + 2016 + rows - 1;
+    uint8_t* fields[] = {
+        reinterpret_cast<uint8_t*>(k + live * 256 + 255),
+        reinterpret_cast<uint8_t*>(v + live * 256),
+        reinterpret_cast<uint8_t*>(layers->ks + live) + 7,
+        reinterpret_cast<uint8_t*>(layers->vs + live)
+    };
+    for (auto field : fields) {
+        *field = 7;
+        snapshot(false, nullptr);
+        *field = 42;
+        snapshot(true, nullptr);
+        assert(*field == 7);
+        *changed = 0;
+        snapshot(false, changed);
+        assert(*changed == 0);
+        *field ^= 1;
+        snapshot(false, changed);
+        assert(*changed == 1);
+        *changed = 0;
+        snapshot(false, changed);
+        assert(*changed == 0);
+    }
+
     // The retry path supplies an untrusted linear draft. A mismatch at
     // any position must emit the target's bonus and invalidate the tail.
     for (int n = 0; n < DFLASH_BLOCK_SIZE; ++n) {
