@@ -32,7 +32,7 @@ int main() {
         assert(__bfloat162float(normalized[i]) == 1.f);
     }
 
-    constexpr int cap = 2048, slots = 2, rows = 16;
+    constexpr int cap = 2048, slots = 2, rows = 32;
     auto k = buffer<int8_t>(slots * cap * 256);
     auto v = buffer<int8_t>(slots * cap * 256);
     auto ks = buffer<__half>(slots * cap * 4);
@@ -42,12 +42,12 @@ int main() {
     auto tmp = buffer<float>(rows * 4096 * 8);
     auto m = buffer<float>(rows * 32 * 8);
     auto l = buffer<float>(rows * 32 * 8);
-    auto seq = buffer<int>(1), offset = buffer<int>(1), length = buffer<int>(1 + rows);
+    auto seq = buffer<int>(1), offset = buffer<int>(1), length = buffer<int>(64);
     // An irregular path with overlapping move destinations (e.g. 2 -> 1, 3 -> 2).
-    constexpr int parent[] = {-1,0,0,2,3,1,4,6,7,8,2,5,6,3,0,10};
+    constexpr int parent[] = {-1,0,0,2,3,1,4,6,7,8,2,5,6,3,0,10,9,6,8,15,18,19,12,0,23,24,21,22,14,0,26,30};
     int depth[rows] = {}, path[rows] = {1};
     for (int i = 1; i < rows; ++i) {
-        path[i] = path[parent[i]] | (1 << i);
+        path[i] = path[parent[i]] | (1u << i);
         depth[i] = depth[parent[i]] + 1;
     }
     std::memcpy(length + 1, path, sizeof path);
@@ -56,20 +56,21 @@ int main() {
     for (int i = 0; i < slots * cap * 4; ++i) ks[i] = vs[i] = __float2half(1);
     // Q=K=0 yields uniform attention. Give every draft row its own V
     // channel so even a single leaked sibling or missing ancestor is visible.
-    for (int start : {0, 63, 246, 300, 2032}) {
+    for (int start : {0, 63, 246, 300, 2016}) {
         *pos = start;
         std::memset(v, 0, slots * cap * 256);
         for (int i = 0; i < rows; ++i)
             for (int h = 0; h < 2; ++h)
                 v[(cap + start + i) * 256 + h * 128 + i] = 1;
         for (bool tree : {false, true}) {
-            *length = tree ? answer_tree::tagged_length : rows;
+            *length = tree ? answer_tree::tagged_length : 16;
+            const int nrows = tree ? rows : 16;
             for (int splits : {1, 4, 8}) {
                 int err = glimmer_gqa_decode_flash(q, k, v, ks, vs, seq, offset, length,
-                    pos, 1, rows, tmp, m, l, out, splits, cap, cap, 1, 1, nullptr);
+                    pos, 1, nrows, tmp, m, l, out, splits, cap, cap, 1, 1, nullptr);
                 assert(err == 0);
                 CUDA_CHECK(cudaDeviceSynchronize());
-                for (int i = 0; i < rows; ++i) {
+                for (int i = 0; i < nrows; ++i) {
                     const int n = start + 1 + (tree ? depth[i] : i);
                     for (int j = 0; j < rows; ++j) {
                         bool visible = tree ? (path[i] & (1u << j)) : j <= i;
@@ -83,23 +84,37 @@ int main() {
 
     // Equal scores break ties by shortlist order. Distinct rows at each
     // depth make querying the physical row instead of depth observable.
-    auto ids = buffer<int>(rows * 16);
-    auto scores = buffer<float>(rows * 16);
-    auto projection = buffer<__nv_bfloat16>(rows * 256);
-    auto codebook = buffer<__nv_bfloat16>(rows * 16 * 256);
+    auto ids = buffer<int>(DFLASH_BLOCK_SIZE * 16);
+    auto scores = buffer<float>(DFLASH_BLOCK_SIZE * 16);
+    auto projection = buffer<__nv_bfloat16>(DFLASH_BLOCK_SIZE * 256);
+    auto codebook = buffer<__nv_bfloat16>(DFLASH_BLOCK_SIZE * 16 * 256);
     auto proposals = buffer<int>(rows);
     auto first = buffer<int>(1);
-    for (int i = 0; i < rows * 16; ++i) ids[i] = i;
+    for (int i = 0; i < DFLASH_BLOCK_SIZE * 16; ++i) ids[i] = i;
     auto cells = buffer<int>(rows);
     for (bool confident : {false, true}) {
         cells[0] = 199;
-        for (int i = 0; i < rows; ++i) scores[i * 16] = confident ? 80.0f : 0.0f;
+        for (int i = 0; i < DFLASH_BLOCK_SIZE; ++i) scores[i * 16] = confident ? 80.0f : 0.0f;
         glimmer_dflash_candidate_select(first, ids, scores, projection, codebook,
                                         codebook, proposals, 1, 1, cells, length, nullptr);
         CUDA_CHECK(cudaDeviceSynchronize());
+        // At most 15 edges can be accepted, even if 31 are proposed.
         for (int i = 1; i < rows; ++i) {
+            const unsigned path = length[1 + i];
+            const unsigned parents = path ^ (1u << i);
+            const int depth = __builtin_popcount(parents);
+            assert(depth > 0 && depth < DFLASH_BLOCK_SIZE);
+            assert((unsigned)length[1 + (31 - __builtin_clz(parents))] == parents);
+            assert(proposals[i] / 16 == depth);
+            assert(cells[i] == answer_tree::encode(199 + i, 199 + depth));
+            for (int j = 1; j < i; ++j) {
+                const unsigned other = length[1 + j] ^ (1u << j);
+                assert(other != parents || proposals[j] != proposals[i]);
+            }
+        }
+        for (int i = 1; i < DFLASH_BLOCK_SIZE; ++i) {
             assert(proposals[i] == (confident ? 16 * i : 16 + i - 1));
-            assert(length[1 + i] == (confident ? (2 << i) - 1 : 1 + (1 << i)));
+            assert(length[1 + i] == (confident ? (2 << i) - 1 : 1 + (1u << i)));
             assert(cells[i] == answer_tree::encode(199 + i, confident ? 199 + i : 200));
         }
     }
@@ -107,7 +122,7 @@ int main() {
     // winning branch grows. Equal scores at depth 3 make it more likely
     // to start the runner-up than to keep following the first branch.
     cells[0] = 23;
-    for (int j = 0; j < rows * 16; ++j) scores[j] = -80.0f;
+    for (int j = 0; j < DFLASH_BLOCK_SIZE * 16; ++j) scores[j] = -80.0f;
     scores[16 + 3] = 2.0f;
     scores[16 + 6] = 1.0f;
     scores[32 + 2] = 5.0f;
@@ -165,9 +180,9 @@ int main() {
     }
     // The retry path supplies an untrusted linear draft. A mismatch at
     // any position must emit the target's bonus and invalidate the tail.
-    for (int n = 0; n < rows; ++n) {
+    for (int n = 0; n < DFLASH_BLOCK_SIZE; ++n) {
         *pos = 199;
-        for (int i = 0; i < rows; ++i) {
+        for (int i = 0; i < DFLASH_BLOCK_SIZE; ++i) {
             draft[i] = 10 + i;
             target[i] = i == n ? 101 : 11 + i;
         }
@@ -175,10 +190,10 @@ int main() {
                                    1, nullptr, 0, seq, length, nullptr);
         CUDA_CHECK(cudaDeviceSynchronize());
         assert(*count == n + 1 && *pos == 200 + n && *anchor == 101);
-        for (int i = 0; i < rows; ++i) {
+        for (int i = 0; i < DFLASH_BLOCK_SIZE; ++i) {
             assert(taps[i] == (i <= n ? 199 + i : -1));
             if (i <= n) assert(tokens[i] == target[i]);
         }
     }
-    puts("Verified linear and tree attention, all 16 paths, tap positions and KV promotion.");
+    puts("Verified linear and tree attention, all 32 paths, tap positions and KV promotion.");
 }

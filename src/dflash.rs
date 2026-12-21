@@ -8,6 +8,8 @@ use std::time::Instant;
 
 pub const DFLASH_LAYERS: usize = 5;
 pub const DFLASH_BLOCK: usize = 16;
+// Each depth can have several candidates. Match answer_tree::rows in CUDA.
+pub const TREE_ROWS: usize = 32;
 pub const DFLASH_MASK_TOKEN: i32 = 201818;
 pub const DFLASH_Q_HEADS: usize = 32;
 pub const DFLASH_KV_HEADS: usize = 8;
@@ -964,7 +966,7 @@ impl DFlashDrafter {
                 table
             });
         }
-        let total_m = b * DFLASH_BLOCK;
+        let total_m = if tree { TREE_ROWS } else { b * DFLASH_BLOCK };
         let (sg, ss) = if tree || retry {
             // One 64-key tile per split, rounded up for graph reuse. Keep
             // fused merge/gate/FP4 packing even for a short prefix. Both

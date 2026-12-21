@@ -601,14 +601,14 @@ __global__ void __launch_bounds__(256, 2) gqa_flash_decode_q16_wmma_kernel(
     const int r1 = groupID + 8;
 
     const int seq = seq_ids[b];
-    const int q_off = q_offsets[b];
+    const int tile = blockIdx.z * 16;
+    const int q_off = q_offsets[b] + tile;
     const bool tree = q_lens[b] == answer_tree::tagged_length;
-    const int n_r = tree ? answer_tree::rows : q_lens[b];
-    const unsigned path1 = tree ? q_lens[1 + r1] : 0xffffu;
-    const unsigned path0 = tree ? q_lens[1 + r0] : 0xffffu;
+    const int n_r = tree ? 16 : q_lens[b];
+    const unsigned path1 = tree ? q_lens[1 + tile + r1] : ~0u;
+    const unsigned path0 = tree ? q_lens[1 + tile + r0] : ~0u;
     const int pos0 = q_pos0[b];
-
-    const int max_k = pos0 + n_r;
+    const int max_k = pos0 + tile + n_r;
     const int min_k = (window_size > 0) ? max(0, pos0 - window_size + 1) : 0;
     const int total_k = max_k - min_k;
     // Keep full tiles on fixed boundaries as a short prefix grows.
@@ -685,8 +685,8 @@ __global__ void __launch_bounds__(256, 2) gqa_flash_decode_q16_wmma_kernel(
                 row_max1 = fmaxf(row_max1, fmaxf(f1.x, f1.y));
             }
         } else {
-            const int qp0 = pos0 + r0;
-            const int qp1 = pos0 + r1;
+            const int qp0 = pos0 + tile + r0;
+            const int qp1 = pos0 + tile + r1;
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 float2 f0 = __half22float2(*reinterpret_cast<__half2*>(&Sh[j][0]));
@@ -1402,7 +1402,7 @@ int glimmer_gqa_decode_flash_ex(
             );
         }
     } else {
-        dim3 q16_grid(num_splits, batch_size * 4);
+        dim3 q16_grid(num_splits, batch_size * 4, batch_size == 1 && total_q_rows == 32 ? 2 : 1);
         if (kv_is_int8) {
             gqa_flash_decode_q16_wmma_kernel<1><<<q16_grid, 256, 0, stream>>>(
                 reinterpret_cast<const __half*>(q_fp16),

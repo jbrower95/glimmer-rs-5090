@@ -2,7 +2,7 @@
 #include <mutex>
 
 // ============================================================================
-// Experiment 3: Exact-M (1 <= M <= 16) Native Blackwell sm_120a NVFP4
+// Experiment 3: Exact-M (1 <= M <= 32) Native Blackwell sm_120a NVFP4
 // Tensor Core GEMM (`mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64`)
 //
 // Computes:
@@ -22,7 +22,7 @@
 //   - For 1 <= M <= 8  (M_TILES=1): ONE m16n8k64 handles ALL M batch rows!
 //   - For 9 <= M <= 16 (M_TILES=2): TWO m16n8k64 reuse the EXACT SAME W tile!
 //   - Macro-tile BK = 256 (128 bytes/row = 1 exact GDDR7 cacheline per 8 threads).
-//   - 3-stage cp.async.cg.shared.global software pipeline with XOR 16B swizzle
+//   - 2- or 3-stage cp.async.cg.shared.global software pipeline with XOR 16B swizzle
 //     (c16 ^ (row & 7)) for 0 bank conflicts on both cp.async and ldmatrix.x4/.x2.
 //   - Prefetches W_scales & A_scales via __ldg before cp.async.wait_group so
 //     scale latency overlaps completely with weight transfer.
@@ -128,7 +128,7 @@ __device__ __forceinline__ void mma_m16n8k64_nvfp4(
 //
 // Template parameters:
 //   BN      : 32 (2 warps = 64 threads) or 64 (4 warps = 128 threads)
-//   M_TILES : 1 (for 1 <= M <= 8) or 2 (for 9 <= M <= 16)
+//   M_TILES : 1 (for 1 <= M <= 8) 2 (9-16), or 4 (17-32)
 //   SPLIT_K : false -> direct BF16 epilogue to Y_bf16
 //             true  -> write FP32 partial sums to workspace [split_k, M, N]
 // ----------------------------------------------------------------------------
@@ -150,12 +150,14 @@ nvfp4_m16_tc_gemm_kernel(
     float beta
 ) {
     static_assert(BN == 32 || BN == 64, "BN must be 32 or 64");
-    static_assert(M_TILES == 1 || M_TILES == 2, "M_TILES must be 1 or 2");
+    static_assert(M_TILES == 1 || M_TILES == 2 || M_TILES == 4, "unsupported M");
 
     constexpr int WARPS = BN / 16;
     constexpr int THREADS = WARPS * 32;
     constexpr int BK_BYTES = 128; // BK = 256 elements = 128 bytes/row
-    constexpr int STAGES = 3;
+    // With four activation tiles a third stage would cost another 12 KiB
+    // per 64-column CTA. Two stages allow more resident CTAs on SM120.
+    constexpr int STAGES = M_TILES == 4 ? 2 : 3;
     constexpr int A_ROWS = M_TILES * 8;
     constexpr int ROWS_PER_STEP = THREADS / 8; // 8 for BN=32, 16 for BN=64
 
@@ -179,7 +181,7 @@ nvfp4_m16_tc_gemm_kernel(
     const int gid = lane >> 2;     // 0..7
     const int tid = lane & 3;      // 0..3
 
-    // Shared memory layout: 3 stages of W [BN x 128B] and A [A_ROWS x 128B],
+    // Shared memory layout: STAGES copies of W [BN x 128B] and A [A_ROWS x 128B],
     // reused after the K-loop as FP32 epilogue staging [A_ROWS x (BN + 1)].
     union SharedStorage {
         struct {
@@ -206,13 +208,8 @@ nvfp4_m16_tc_gemm_kernel(
                            + (size_t)((w_sc_row & 31) << 4)
                            + (size_t)(((w_sc_row & 127) >> 5) << 2);
 
-    // Precompute A_scales in-tile offsets (for M <= 16: rt == 0 and sub == 0!)
+    // Precompute A_scales in-tile offsets (for M <= 32: rt == 0 and sub == 0!)
     //   nvfp4_scale_offset(m, 4*kt, k_chunks64) == (kt << 9) + (m << 4)
-    const bool a_sc0_valid = (gid < M);
-    const bool a_sc1_valid = (M_TILES == 2) && ((gid + 8) < M);
-    const size_t a_sc0_off = (size_t)gid << 4;
-    const size_t a_sc1_off = (size_t)(gid + 8) << 4;
-
     // Precompute ldmatrix row coordinates for this lane
     const int ldm_w_row = wid * 16 + (lane & 7) + (((lane >> 3) & 1) << 3);
     const int ldm_w_c16_lo = lane >> 4;        // 0 or 1
@@ -284,7 +281,7 @@ nvfp4_m16_tc_gemm_kernel(
     // Wait for prior PDL producer's outputs before reading A_codes/A_scales
     cudaGridDependencySynchronize();
 
-    // Pipeline prologue: issue first STAGES - 1 = 2 macro-tiles
+    // Pipeline prologue: issue first STAGES - 1 macro-tiles
     #pragma unroll
     for (int s = 0; s < STAGES - 1; ++s) {
         if (s < num_iters) {
@@ -302,46 +299,19 @@ nvfp4_m16_tc_gemm_kernel(
         // Prefetch W_scales and A_scales for all 4 k_tiles of `iter` BEFORE
         // waiting on cp.async so scale loads overlap with W/A transfer!
         uint32_t sA[4];
-        uint32_t sB0[4];
-        uint32_t sB1[4];
-
-        if (rem_kt >= 4) {
-            #pragma unroll
-            for (int ks = 0; ks < 4; ++ks) {
-                const size_t kt_off = (size_t)(kt_base + ks) << 9;
-                sA[ks]  = __ldg(reinterpret_cast<const uint32_t*>(W_scales + w_sc_base + kt_off));
-                sB0[ks] = a_sc0_valid
-                    ? __ldg(reinterpret_cast<const uint32_t*>(A_scales + kt_off + a_sc0_off))
-                    : 0u;
-                if constexpr (M_TILES == 2) {
-                    sB1[ks] = a_sc1_valid
-                        ? __ldg(reinterpret_cast<const uint32_t*>(A_scales + kt_off + a_sc1_off))
-                        : 0u;
-                }
-            }
-        } else {
-            #pragma unroll
-            for (int ks = 0; ks < 4; ++ks) {
-                if (ks < rem_kt) {
-                    const size_t kt_off = (size_t)(kt_base + ks) << 9;
-                    sA[ks]  = __ldg(reinterpret_cast<const uint32_t*>(W_scales + w_sc_base + kt_off));
-                    sB0[ks] = a_sc0_valid
-                        ? __ldg(reinterpret_cast<const uint32_t*>(A_scales + kt_off + a_sc0_off))
-                        : 0u;
-                    if constexpr (M_TILES == 2) {
-                        sB1[ks] = a_sc1_valid
-                            ? __ldg(reinterpret_cast<const uint32_t*>(A_scales + kt_off + a_sc1_off))
-                            : 0u;
-                    }
-                } else {
-                    sA[ks] = 0u;
-                    sB0[ks] = 0u;
-                    sB1[ks] = 0u;
-                }
+        uint32_t sb[M_TILES][4];
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const size_t kt_off = (size_t)(kt_base + ks) << 9;
+            sA[ks] = ks < rem_kt ? __ldg(reinterpret_cast<const uint32_t*>(W_scales + w_sc_base + kt_off)) : 0;
+#pragma unroll
+            for (int mt = 0; mt < M_TILES; ++mt) {
+                int row = gid + mt * 8;
+                sb[mt][ks] = (ks < rem_kt && row < M)
+                    ? __ldg(reinterpret_cast<const uint32_t*>(A_scales + kt_off + (row << 4))) : 0;
             }
         }
-
-        // Wait for cur_stage copy to complete (leave at most STAGES-2 = 1 group in flight)
+        // Wait for cur_stage copy to complete (leave at most STAGES-2 groups in flight)
         cp_async_wait<STAGES - 2>();
         __syncthreads();
 
@@ -358,80 +328,23 @@ nvfp4_m16_tc_gemm_kernel(
         const uint8_t* smem_A = smem.pipe.A[cur_stage];
         const int n_steps = (rem_kt >= 4) ? 4 : rem_kt;
 
-        if (n_steps == 4) {
-            #pragma unroll
-            for (int ks = 0; ks < 4; ++ks) {
-                uint32_t a0, a1, a2, a3;
-                const int w_c16 = (ks << 1) + ldm_w_c16_lo;
-                ldmatrix_x4(
-                    a0, a1, a2, a3,
-                    smem_W + ldm_w_row * BK_BYTES + ((w_c16 ^ (lane & 7)) << 4)
-                );
-
-                // Batch rows m = 0..7
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            if (ks >= n_steps) break;
+            uint32_t a0, a1, a2, a3;
+            const int w_c16 = (ks << 1) + ldm_w_c16_lo;
+            ldmatrix_x4(a0, a1, a2, a3,
+                smem_W + ldm_w_row * BK_BYTES + ((w_c16 ^ (lane & 7)) << 4));
+            const int a_c16 = (ks << 1) + ldm_a_c16_lo;
+#pragma unroll
+            for (int mt = 0; mt < M_TILES; ++mt) {
                 uint32_t b0, b1;
-                const int a_c16 = (ks << 1) + ldm_a_c16_lo;
-                ldmatrix_x2(
-                    b0, b1,
-                    smem_A + ldm_a_row_lo * BK_BYTES + ((a_c16 ^ ldm_a_row_lo) << 4)
-                );
+                ldmatrix_x2(b0, b1, smem_A + (mt * 8 + ldm_a_row_lo) * BK_BYTES + ((a_c16 ^ ldm_a_row_lo) << 4));
                 mma_m16n8k64_nvfp4(
-                    acc[0][0], acc[0][1], acc[0][2], acc[0][3],
+                    acc[mt][0], acc[mt][1], acc[mt][2], acc[mt][3],
                     a0, a1, a2, a3, b0, b1,
-                    acc[0][0], acc[0][1], acc[0][2], acc[0][3],
-                    sA[ks], sB0[ks]
-                );
-
-                // Batch rows m = 8..15 (reuses exact same W registers a0..a3 and sA[ks]!)
-                if constexpr (M_TILES == 2) {
-                    uint32_t b10, b11;
-                    ldmatrix_x2(
-                        b10, b11,
-                        smem_A + (8 + ldm_a_row_lo) * BK_BYTES + ((a_c16 ^ ldm_a_row_lo) << 4)
-                    );
-                    mma_m16n8k64_nvfp4(
-                        acc[1][0], acc[1][1], acc[1][2], acc[1][3],
-                        a0, a1, a2, a3, b10, b11,
-                        acc[1][0], acc[1][1], acc[1][2], acc[1][3],
-                        sA[ks], sB1[ks]
-                    );
-                }
-            }
-        } else {
-            for (int ks = 0; ks < n_steps; ++ks) {
-                uint32_t a0, a1, a2, a3;
-                const int w_c16 = (ks << 1) + ldm_w_c16_lo;
-                ldmatrix_x4(
-                    a0, a1, a2, a3,
-                    smem_W + ldm_w_row * BK_BYTES + ((w_c16 ^ (lane & 7)) << 4)
-                );
-
-                uint32_t b0, b1;
-                const int a_c16 = (ks << 1) + ldm_a_c16_lo;
-                ldmatrix_x2(
-                    b0, b1,
-                    smem_A + ldm_a_row_lo * BK_BYTES + ((a_c16 ^ ldm_a_row_lo) << 4)
-                );
-                mma_m16n8k64_nvfp4(
-                    acc[0][0], acc[0][1], acc[0][2], acc[0][3],
-                    a0, a1, a2, a3, b0, b1,
-                    acc[0][0], acc[0][1], acc[0][2], acc[0][3],
-                    sA[ks], sB0[ks]
-                );
-
-                if constexpr (M_TILES == 2) {
-                    uint32_t b10, b11;
-                    ldmatrix_x2(
-                        b10, b11,
-                        smem_A + (8 + ldm_a_row_lo) * BK_BYTES + ((a_c16 ^ ldm_a_row_lo) << 4)
-                    );
-                    mma_m16n8k64_nvfp4(
-                        acc[1][0], acc[1][1], acc[1][2], acc[1][3],
-                        a0, a1, a2, a3, b10, b11,
-                        acc[1][0], acc[1][1], acc[1][2], acc[1][3],
-                        sA[ks], sB1[ks]
-                    );
-                }
+                    acc[mt][0], acc[mt][1], acc[mt][2], acc[mt][3],
+                    sA[ks], sb[mt][ks]);
             }
         }
     }
@@ -559,7 +472,7 @@ struct SplitKWorkspace {
             return -2;
         }
         if (buf) cudaFree(buf);
-        // Allocate at least 16 MB so typical M<=16 Split-K shapes never reallocate
+        // Allocate at least 16 MB so typical M<=32 Split-K shapes never reallocate
         const size_t alloc_bytes = (need_bytes > (16ULL << 20)) ? need_bytes : (16ULL << 20);
         cudaError_t err = cudaMalloc(&buf, alloc_bytes);
         if (err != cudaSuccess) {
@@ -664,9 +577,9 @@ int glimmer_nvfp4_m16_tc_gemm_ex(
     int bn, int split_k,
     cudaStream_t stream
 ) {
-    if (M < 1 || M > 16 || (N & 31) != 0 || (K & 63) != 0) {
+    if (M < 1 || M > 32 || (N & 31) != 0 || (K & 63) != 0) {
         fprintf(stderr, "glimmer_nvfp4_m16_tc_gemm_ex: invalid dims M=%d N=%d K=%d "
-                        "(require 1<=M<=16, N%%32==0, K%%64==0)\n", M, N, K);
+                        "(require 1<=M<=32, N%%32==0, K%%64==0)\n", M, N, K);
         return -1;
     }
     if (bn != 32 && bn != 64) bn = 32;
@@ -682,14 +595,18 @@ int glimmer_nvfp4_m16_tc_gemm_ex(
     if (bn == 64) {
         if (M <= 8) {
             return launch_m16_tc_impl<64, 1>(M, N, K, Wc, Ws, Ac, As, Y, alpha, d_alpha, beta, split_k, stream);
-        } else {
+        } else if (M <= 16) {
             return launch_m16_tc_impl<64, 2>(M, N, K, Wc, Ws, Ac, As, Y, alpha, d_alpha, beta, split_k, stream);
+        } else {
+            return launch_m16_tc_impl<64, 4>(M, N, K, Wc, Ws, Ac, As, Y, alpha, d_alpha, beta, split_k, stream);
         }
     } else {
         if (M <= 8) {
             return launch_m16_tc_impl<32, 1>(M, N, K, Wc, Ws, Ac, As, Y, alpha, d_alpha, beta, split_k, stream);
-        } else {
+        } else if (M <= 16) {
             return launch_m16_tc_impl<32, 2>(M, N, K, Wc, Ws, Ac, As, Y, alpha, d_alpha, beta, split_k, stream);
+        } else {
+            return launch_m16_tc_impl<32, 4>(M, N, K, Wc, Ws, Ac, As, Y, alpha, d_alpha, beta, split_k, stream);
         }
     }
 }

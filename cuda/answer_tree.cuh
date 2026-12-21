@@ -1,13 +1,13 @@
 #pragma once
 
-// Solo verification uses one 16-bit ancestor mask per row. The masks
+// Solo verification uses one 32-bit ancestor mask per row. The masks
 // follow the tagged length in the otherwise unused batch lengths buffer.
 // Each mask includes the row itself. Parents always precede their children.
 namespace answer_tree {
-constexpr int rows = 16;
+constexpr int rows = 32;
 constexpr int tagged_length = -rows;
 __device__ __forceinline__ bool visible(unsigned mask, int offset) {
-    return offset < 0 || ((mask >> (offset & 15)) & 1u);
+    return offset < 0 || ((mask >> (offset & 31)) & 1u);
 }
 
 // Negative entries carry both the physical cell and the logical token

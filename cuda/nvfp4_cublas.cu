@@ -36,6 +36,22 @@ struct GemmKeyHash {
     }
 };
 
+// The short attention output projection has a small reduction dimension.
+// Timing noise between split and unsplit variants can change rounding
+// enough to perturb subsequent greedy decoding. Prefer the first unsplit
+// heuristic here, falling back to normal tuning if none is available.
+int short_projection(const GemmKey& key, const cublasLtMatmulHeuristicResult_t* heur, int count) {
+    if (key.M > 256 || key.K != 4096 || key.N != 6656) return -1;
+    for (int i = 0; i < count; ++i) {
+        int split = 0;
+        size_t bytes = 0;
+        if (heur[i].state == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulAlgoConfigGetAttribute(&heur[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
+                &split, sizeof(split), &bytes) == CUBLAS_STATUS_SUCCESS && split == 1) return i;
+    }
+    return -1;
+}
+
 struct CachedAlgo {
     cublasLtMatmulAlgo_t algo;
     bool valid = false;
@@ -68,10 +84,10 @@ struct CublasCtx {
 CublasCtx g_cublas;
 
 // Compute optimal padded M:
-//   - For M <= 16: exact M via our native Blackwell sm_120a m16n8k64 NVFP4 TC kernel (ZERO padding waste!)
-//   - For 17 <= M <= 64: M_pad = 64 for cublasLt 128x128x256 tile
+//   - For M <= 32: exact M via our native Blackwell sm_120a m16n8k64 NVFP4 TC kernel (ZERO padding waste!)
+//   - For 33 <= M <= 64: M_pad = 64 for cublasLt 128x128x256 tile
 int nvfp4_pad_m(int M) {
-    if (M <= 16) return M;
+    if (M <= 32) return M;
     if (M <= 64) return 64;
     if (M <= 128) return 128;
     // Align up to 16 for NVFP4 tensor core tiles
@@ -161,7 +177,7 @@ int glimmer_nvfp4_gemm(
     cudaStream_t stream
 ) {
     g_cublas.init();
-    if (M >= 1 && M <= 16 && (N & 63) == 0 && (K & 63) == 0) {
+    if (M >= 1 && M <= 32 && (N & 63) == 0 && (K & 63) == 0) {
         return glimmer_nvfp4_m16_tc_gemm(
             M, N, K, W_codes, W_scales, X_codes, X_scales, Y_bf16, alpha, beta, stream
         );
@@ -211,8 +227,9 @@ int glimmer_nvfp4_gemm(
         // L2-COLD online autotune across top heuristics + Split-K ONLY when NOT capturing a CUDA graph
         cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
         cudaStreamIsCapturing(stream, &cap_st);
-        cublasLtMatmulAlgo_t best_algo = heur[0].algo;
-        if (cap_st == cudaStreamCaptureStatusNone && beta == 0.0f) {
+        const int preferred = short_projection(key, heur, returned);
+        cublasLtMatmulAlgo_t best_algo = heur[preferred >= 0 ? preferred : 0].algo;
+        if (preferred < 0 && cap_st == cudaStreamCaptureStatusNone && beta == 0.0f) {
             bool try_sk = (M_eff <= 128 && N <= 10240);
             auto cands = build_candidates(heur, returned, 16, try_sk);
             if (cands.size() > 1) {
@@ -280,7 +297,7 @@ int glimmer_nvfp4_gemm_dev_alpha(
     cudaStream_t stream
 ) {
     g_cublas.init();
-    if (M >= 1 && M <= 16 && (N & 63) == 0 && (K & 63) == 0) {
+    if (M >= 1 && M <= 32 && (N & 63) == 0 && (K & 63) == 0) {
         return glimmer_nvfp4_m16_tc_gemm_dev_alpha(
             M, N, K, W_codes, W_scales, X_codes, X_scales, Y_bf16, d_alpha, stream
         );
@@ -327,8 +344,9 @@ int glimmer_nvfp4_gemm_dev_alpha(
         }
         cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
         cudaStreamIsCapturing(stream, &cap_st);
-        int best_idx = 0;
-        if (cap_st == cudaStreamCaptureStatusNone && returned > 1) {
+        const int preferred = short_projection(key, heur, returned);
+        int best_idx = preferred >= 0 ? preferred : 0;
+        if (preferred < 0 && cap_st == cudaStreamCaptureStatusNone && returned > 1) {
             cudaEvent_t e0, e1;
             cudaEventCreate(&e0); cudaEventCreate(&e1);
             float best_ms = 1e30f;

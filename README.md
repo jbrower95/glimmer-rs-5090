@@ -9,7 +9,7 @@ Built to push the RTX 5090 to its physical silicon limits across single-stream l
 ## Key Highlights
 
 - **Custom Blackwell `sm_120a` NVFP4 Tensor Core GEMM (`cuda/nvfp4_m16_tc.cu`)**:
-  - Hand-assembled native `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64` with 3-stage `cp.async.cg`, XOR shared-memory swizzling, Split-K + Blackwell Programmatic Dependent Launch (PDL), and `0` register spills.
+  - Hand-assembled native `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64` with XOR shared-memory swizzling, split-K and Blackwell Programmatic Dependent Launch (PDL). The `cp.async.cg` pipeline uses three stages for up to 16 rows and two for 17–32 rows.
   - Beats **NVIDIA `cuBLASLt 13.2` by 2.09×–4.62×** at `M ≤ 16` with `0.00000` max error, hitting **100.3% of empirical GDDR7 read bandwidth** on `ffn_gate_up`.
 - **Zero-Sync Single-Mega-Graph DFlash2 Loop (`src/dflash.rs`, `cuda/dflash2.cu`)**:
   - Runs `prep → DFlash2 5-layer draft → 52-layer target verify → GPU prefix accept → tap ingest` inside **one single CUDA Graph launch** (`15.00 ms/win`) with GPU-resident state, pinned host D2H buffers, zero draft/verify syncs, and zero H2D token roundtrips.
@@ -131,11 +131,13 @@ deliberations. The tree drafter reads raw dequantized embeddings. The
 target and linear drafter retain their embedding RMSNorm.
 
 The GPU ranks continuations by cumulative log probability with a
-small bonus per edge. It can spend all 15 draft rows on one confident
-continuation or verify alternatives at several depths. The target
-checks each token and commits only the accepted path. Verification
-splits the prefix into fixed 64-token tiles so the GPU can fuse
-attention merging, gating and FP4 packing even on short prompts.
+small bonus per edge. Each 16-position DFlash block supplies candidates
+for up to 15 steps. The target verifies the anchor and 31 guesses
+together using two attention tiles. Each row sees only its ancestors and
+itself. The engine commits a single matching path plus the next prediction,
+at most 16 tokens per pass. Verification splits the prefix into fixed
+64-token tiles so the GPU can fuse attention merging, gating and FP4
+packing even on short prompts.
 Batches, tool calls and longer contexts use linear drafts.
 
 Set `"answer_tree": false` on a chat request to compare linear decoding
@@ -143,6 +145,15 @@ with the same answer budget. Greedy wording can differ across the two
 attention layouts. Non-streaming chat replies include `timings.budget`
 when the switch occurs, with the window and token counts before the switch,
 transition time, header length and number of tree windows after the switch.
+
+When a prompt repeats, the server prefers to keep its KV prefix in a
+free slot. A different request sharing fewer than 256 tokens can use an
+empty slot instead. On equal prefix matches, the server prefers to keep
+the repeated prompt. This never reserves capacity or skips generation.
+
+For short prefills of up to 256 rows, the attention output projection
+prefers a single cuBLASLt reduction when available. This limits rounding
+differences between runs that can affect which guesses the target accepts.
 
 For repeated chat requests, set `"retry_draft": true` on both the first
 request and its retry. This is off by default. After a forced answer
@@ -167,6 +178,10 @@ loading weights.
 nvcc -O3 -std=c++20 -arch=sm_120a --use_fast_math --expt-relaxed-constexpr \
   tests/answer_tree.cu -o target/check-answer-tree
 ./target/check-answer-tree
+
+nvcc -O3 -std=c++20 -arch=sm_120a --use_fast_math --expt-relaxed-constexpr \
+  tests/nvfp4_rows.cu -o target/check-nvfp4-rows
+./target/check-nvfp4-rows
 ```
 
 Use this backend block in the Mesh configuration and keep clients pointed

@@ -4,7 +4,7 @@ use crate::basalt_loader::BasaltMmap;
 use crate::chat::{
     ChatRenderer, GlimmerParser, ParseEvent, ParsedToolCall, forced_tool_opening, normalize_tools,
 };
-use crate::dflash::{DFLASH_BLOCK, DFlashDrafter, Proposal};
+use crate::dflash::{DFLASH_BLOCK, DFlashDrafter, Proposal, TREE_ROWS};
 use crate::engine::{GlimmerEngine, PrecisionMode};
 use crate::tokenizer::{BpeTokenizer, StreamDetokenizer};
 use axum::Router;
@@ -159,8 +159,10 @@ fn unix_now() -> u64 {
         .as_secs()
 }
 
+#[derive(Default)]
 struct SlotCache {
     tokens: Vec<i32>,
+    hot_prefix: usize,
     allow_retry: bool,
     in_use: bool,
 }
@@ -335,6 +337,8 @@ fn allocate_slots(slots: &mut [SlotCache], prompt: &[i32], span: usize) -> Optio
         let mut best_slot: Option<usize> = None;
         let mut best_reuse: usize = 0;
         let mut best_empty: Option<usize> = None;
+        const SHORT_PREFIX: usize = 256;
+        let mut protected = false;
         for (i, s) in slots.iter().enumerate() {
             if s.in_use {
                 continue;
@@ -350,10 +354,21 @@ fn allocate_slots(slots: &mut [SlotCache], prompt: &[i32], span: usize) -> Optio
             } else {
                 0
             };
-            if valid_reuse > best_reuse {
+            // Avoid evicting a repeated prompt for a different request
+            // sharing just its opening. Never sacrifice a longer match
+            // between occupied slots or reserve a slot against admission.
+            let avoid = valid_reuse < s.hot_prefix && valid_reuse < max_lcp;
+            if valid_reuse > best_reuse || (valid_reuse == best_reuse && protected && !avoid) {
                 best_reuse = valid_reuse;
                 best_slot = Some(i);
+                protected = avoid;
             }
+        }
+        // Use spare capacity for a new short prefix. Keep long prefix
+        // hits where the cost of rebuilding the KV cache would be high.
+        if protected && best_reuse < SHORT_PREFIX && best_empty.is_some() {
+            best_slot = best_empty;
+            best_reuse = 0;
         }
         let chosen = best_slot
             .or(best_empty)
@@ -372,6 +387,7 @@ fn allocate_slots(slots: &mut [SlotCache], prompt: &[i32], span: usize) -> Optio
                 slots[i].in_use = true;
                 if i != base {
                     slots[i].tokens.clear();
+                    slots[i].hot_prefix = 0;
                     slots[i].allow_retry = false;
                 }
             }
@@ -443,13 +459,7 @@ fn engine_worker_loop(
         }
     };
 
-    let mut slots: Vec<SlotCache> = (0..cfg.slots)
-        .map(|_| SlotCache {
-            tokens: Vec::new(),
-            in_use: false,
-            allow_retry: false,
-        })
-        .collect();
+    let mut slots: Vec<SlotCache> = (0..cfg.slots).map(|_| SlotCache::default()).collect();
     let mut pending: VecDeque<GenRequest> = VecDeque::new();
     let mut active: Vec<ActiveReq> = Vec::new();
     let mut active_set_dirty = true;
@@ -559,6 +569,11 @@ fn engine_worker_loop(
                 } else {
                     Vec::new()
                 };
+                slots[base_slot].hot_prefix = if previous.starts_with(&req.prompt_ids) {
+                    req.prompt_ids.len()
+                } else {
+                    0
+                };
                 slots[base_slot].allow_retry = allow_retry;
                 slots[base_slot].tokens.clear();
                 slots[base_slot].tokens.extend_from_slice(&req.prompt_ids);
@@ -626,9 +641,13 @@ fn engine_worker_loop(
         let seq_ids: Vec<i32> = active.iter().map(|a| a.base_slot as i32).collect();
         let anchors: Vec<i32> = active.iter().map(|a| a.anchor).collect();
         let ctx_lens: Vec<i32> = active.iter().map(|a| a.cur_pos as i32).collect();
-        let max_kv_len = active.iter().map(|a| a.cur_pos).max().unwrap_or(0) + DFLASH_BLOCK;
-
-        let tree = cfg.reserve_answer && active.len() == 1 && active[0].use_answer_tree(max_kv_len);
+        let max_pos = active.iter().map(|a| a.cur_pos).max().unwrap_or(0);
+        // Physical storage must cover every sibling, even though the
+        // accepted path is at most one 16-token draft block.
+        let tree = cfg.reserve_answer
+            && active.len() == 1
+            && active[0].use_answer_tree(max_pos + TREE_ROWS)
+            && max_pos + TREE_ROWS <= active[0].span_slots * cfg.slot_global_ctx;
         let proposal = if !tree {
             Proposal::Linear
         } else {
@@ -637,6 +656,12 @@ fn engine_worker_loop(
                 .and_then(|_| retry_block(&a.retry_tokens, &slots[a.base_slot].tokens))
                 .map_or(Proposal::Tree, Proposal::Retry)
         };
+        let rows = if matches!(proposal, Proposal::Tree) {
+            TREE_ROWS
+        } else {
+            DFLASH_BLOCK
+        };
+        let max_kv_len = max_pos + rows;
         let committed_batch = df.step_mega_batch(
             eng,
             &seq_ids,
@@ -665,7 +690,7 @@ fn engine_worker_loop(
                     Proposal::Linear => {}
                 }
             }
-            a.draft_offered += DFLASH_BLOCK - 1;
+            a.draft_offered += rows - 1;
             a.draft_accepted += n_commit.saturating_sub(1);
             a.cur_pos += n_commit;
             if let Some(&last) = committed.last() {
@@ -794,6 +819,7 @@ fn handle_cmd(
             *gpu = None;
             for s in slots.iter_mut() {
                 s.tokens.clear();
+                s.hot_prefix = 0;
                 s.allow_retry = false;
                 s.in_use = false;
             }
@@ -2012,6 +2038,26 @@ pub fn run_server(cfg: ServerConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hot_prefix_yields_to_exact_hits_and_busy_slots() {
+        let mut slots = [
+            SlotCache {
+                tokens: vec![1, 2, 3, 4, 5],
+                hot_prefix: 4,
+                ..Default::default()
+            },
+            SlotCache::default(),
+        ];
+        assert_eq!(allocate_slots(&mut slots, &[1, 2, 7, 8], 1), Some((1, 0)));
+        slots[1].tokens = vec![1, 2, 7, 8, 9];
+        slots[1].in_use = false;
+        assert_eq!(allocate_slots(&mut slots, &[1, 2, 6, 7], 1), Some((1, 2)));
+        assert_eq!(allocate_slots(&mut slots, &[1, 2, 6, 7], 1), Some((0, 2)));
+        slots[0].in_use = false;
+        slots[1].in_use = false;
+        assert_eq!(allocate_slots(&mut slots, &[1, 2, 3, 4], 1), Some((0, 3)));
+    }
 
     #[test]
     fn retries_require_a_complete_block_and_identical_history() {
