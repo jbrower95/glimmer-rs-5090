@@ -32,6 +32,14 @@ pub enum Proposal {
     Retry([i32; DFLASH_BLOCK]),
 }
 
+#[derive(Clone, Copy)]
+pub enum TreeEnd {
+    OutputLimit,
+    FullBlock,
+    OutsideShortlist,
+    Pruned,
+}
+
 pub struct DFlashLayerWeights {
     pub attn_norm: DevBuf,
     pub post_attn_norm: DevBuf,
@@ -1136,6 +1144,7 @@ impl DFlashDrafter {
                     eng.kv_layers.len() as i32,
                     this.d_block_seq_ids.ptr as *const i32,
                     eng.d_batch_q_lens.ptr.cast(),
+                    this.d_cand_ids.ptr.cast(),
                     eng.stream,
                 );
             }
@@ -1337,14 +1346,23 @@ impl DFlashDrafter {
         verify_prec: PrecisionMode,
         draft_w4a4: bool,
         proposal: Proposal,
+        remaining: usize,
         checkpoint_window: Option<usize>,
-    ) -> (Vec<Vec<i32>>, bool) {
+    ) -> (Vec<Vec<i32>>, bool, Option<TreeEnd>) {
         let b = seq_ids.len();
         assert!(b >= 1 && b <= self.max_batch);
         if seed_state {
             self.d_block_seq_ids.copy_from_slice_async(seq_ids, eng.stream);
             self.d_anchors.copy_from_slice_async(anchors, eng.stream);
-            self.d_block_ctx_lens.copy_from_slice_async(ctx_lens, eng.stream);
+            if b == 1 {
+                // The solo tree reads a fixed end position from the unused second
+                // slot. Acceptance advances slot zero on device. A batch change
+                // or a forced answer transition reseeds both together.
+                let end = ctx_lens[0].saturating_add(remaining.min(i32::MAX as usize) as i32);
+                self.d_block_ctx_lens.copy_from_slice_async(&[ctx_lens[0], end], eng.stream);
+            } else {
+                self.d_block_ctx_lens.copy_from_slice_async(ctx_lens, eng.stream);
+            }
         }
         if let Proposal::Retry(ref rows) = proposal {
             assert_eq!(anchors, &[rows[0]]);
@@ -1400,7 +1418,20 @@ impl DFlashDrafter {
             }
             out.push(toks);
         }
-        (out, hit)
+        let tree_end = matches!(proposal, Proposal::Tree).then(|| {
+            let n = out[0].len();
+            if n >= remaining {
+                TreeEnd::OutputLimit
+            } else if n == DFLASH_BLOCK {
+                TreeEnd::FullBlock
+            } else if unsafe { *self.h_commit_tokens.add(DFLASH_BLOCK - 1) } != 0 {
+                // Only a partial path has a spare word for the CUDA flag.
+                TreeEnd::Pruned
+            } else {
+                TreeEnd::OutsideShortlist
+            }
+        });
+        (out, hit, tree_end)
     }
 
     /// Run a full single-sequence speculative generation with DFlash2 (fully CUDA-Graphed!).

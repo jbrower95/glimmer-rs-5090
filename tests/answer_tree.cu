@@ -2,6 +2,7 @@
 #include "../cuda/attention.cu"
 #include "../cuda/dflash2.cu"
 #include "../cuda/quant_norm.cu"
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 
@@ -155,6 +156,30 @@ int main() {
     auto first = buffer<int>(1);
     for (int i = 0; i < DFLASH_BLOCK_SIZE * 16; ++i) ids[i] = i;
     auto cells = buffer<int>(rows);
+    auto ctx = buffer<int>(2);
+    auto draft_block = buffer<int>(16), block_positions = buffer<int>(16);
+    auto seq_rows = buffer<int>(rows), batch_seq = buffer<int>(1);
+    ctx[1] = 230;
+    for (int remaining : {31, 16, 15, 8, 4, 3, 2, 1}) {
+        ctx[0] = ctx[1] - remaining;
+        glimmer_dflash_mega_prep(seq, first, ctx, draft_block, block_positions, seq_rows,
+                               cells, batch_seq, offset, length, pos, 1, 1, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        const int limit = std::min(15, std::max(2, remaining - 1));
+        assert(length[answer_tree::depth_index] == limit);
+        for (int i = 0; i < DFLASH_BLOCK_SIZE; ++i) scores[i * 16] = 80.f;
+        glimmer_dflash_candidate_select(first, ids, scores, projection, codebook,
+                                       codebook, proposals, 1, 1, cells, length, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        for (int i = 1; i < rows; ++i) {
+            const unsigned mask = length[1 + i];
+            const int d = __builtin_popcount(mask) - 1;
+            assert(d >= 1 && d <= limit && proposals[i] / 16 == d);
+            assert(cells[i] == answer_tree::encode(ctx[0] + i, ctx[0] + d));
+            if (i <= limit) assert(d == i && proposals[i] == 16 * i);
+        }
+    }
+    length[answer_tree::depth_index] = 15;
     for (bool confident : {false, true}) {
         cells[0] = 199;
         for (int i = 0; i < DFLASH_BLOCK_SIZE; ++i) scores[i * 16] = confident ? 80.0f : 0.0f;
@@ -228,10 +253,15 @@ int main() {
             }
             for (int i = leaf; i; i = parent[i])
                 target[parent[i]] = i;
+            // The bonus is present only in the second case, at the last
+            // candidate of the next depth. It must never be accepted twice.
+            std::fill_n(ids, 16 * DFLASH_BLOCK_SIZE, 0);
+            if (test_case) ids[(depth[leaf] + 1) * 16 + 15] = 100;
             glimmer_dflash_mega_accept(draft, target, anchor, pos, taps, count, tokens,
-                                       1, layers, 1, seq, length, nullptr);
+                                       1, layers, 1, seq, length, ids, nullptr);
             CUDA_CHECK(cudaDeviceSynchronize());
             assert(*anchor == 100 && tokens[*count - 1] == 100);
+            assert(tokens[DFLASH_BLOCK_SIZE - 1] == test_case);
             assert(*count == depth[leaf] + 1 && *pos == start_pos + *count);
             for (int i = 0; i < rows; ++i) {
                 if (!(path[leaf] & (1u << i))) {
@@ -248,6 +278,20 @@ int main() {
             }
         }
     }
+    // The last word is a real token when all 15 edges match. No shortlist
+    // exists for the bonus at depth 16.
+    *pos = 199;
+    for (int i = 0; i < rows; ++i) {
+        draft[i] = i;
+        target[i] = i == 15 ? 777 : i + 1;
+        length[1 + i] = i < 16 ? (2u << i) - 1 : (1u << i) | 1u;
+    }
+    glimmer_dflash_mega_accept(draft, target, anchor, pos, taps, count, tokens,
+                               1, layers, 1, seq, length, ids, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    assert(*count == 16 && *anchor == 777 && tokens[15] == 777);
+    for (int i = 0; i < 15; ++i) assert(tokens[i] == i + 1);
+
     // Checkpoint roundtrip at a nonzero offset and slot. A single changed
     // byte in either plane or scale must invalidate a previously exact key.
     auto saved = buffer<CheckpointCell>(rows);
@@ -289,7 +333,7 @@ int main() {
             target[i] = i == n ? 101 : 11 + i;
         }
         glimmer_dflash_mega_accept(draft, target, anchor, pos, taps, count, tokens,
-                                   1, nullptr, 0, seq, length, nullptr);
+                                   1, nullptr, 0, seq, length, nullptr, nullptr);
         CUDA_CHECK(cudaDeviceSynchronize());
         assert(*count == n + 1 && *pos == 200 + n && *anchor == 101);
         for (int i = 0; i < DFLASH_BLOCK_SIZE; ++i) {
