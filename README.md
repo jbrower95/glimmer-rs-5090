@@ -130,17 +130,33 @@ answer transition. This preserves the timing of the cutoff in longer
 deliberations. The tree drafter reads raw dequantized embeddings. The
 target and linear drafter retain their embedding RMSNorm.
 
-At each step the GPU ranks partial continuations by
-their cumulative log probability. It can use all 15 draft rows for one
-confident continuation or verify alternatives at several depths. The
-target checks each token and commits only the accepted path. Batches,
-tool calls and longer contexts use linear drafts.
+The GPU ranks continuations by cumulative log probability with a
+small bonus per edge. It can spend all 15 draft rows on one confident
+continuation or verify alternatives at several depths. The target
+checks each token and commits only the accepted path. Verification
+splits the prefix into fixed 64-token tiles so the GPU can fuse
+attention merging, gating and FP4 packing even on short prompts.
+Batches, tool calls and longer contexts use linear drafts.
 
 Set `"answer_tree": false` on a chat request to compare linear decoding
 with the same answer budget. Greedy wording can differ across the two
 attention layouts. Non-streaming chat replies include `timings.budget`
 when the switch occurs, with the window and token counts before the switch,
 transition time, header length and number of tree windows after the switch.
+
+For repeated chat requests, set `"retry_draft": true` on both the first
+request and its retry. This is off by default. After a forced answer
+transition, a matching slot can suggest blocks of 15 tokens from the
+previous continuation. The entire token prefix must match, including
+the prompt, reasoning, control tokens and answer so far. The target
+runs on every block and stops accepting guesses at the first mismatch.
+Normal speculation resumes on divergence or when fewer than 15 guesses
+remain. As with other changes in attention layout, the wording may vary.
+No extra history survives a request beyond the existing slot cache.
+
+`timings.budget.retry_windows` counts these verification passes and
+`retry_accepted` counts their accepted guesses, excluding bonus tokens.
+Leave retries disabled when measuring fresh generation.
 
 On an idle server started as above, run `python3 tests/answer_budget.py` to
 check short and long contexts. The separate CUDA test checks embeddings,

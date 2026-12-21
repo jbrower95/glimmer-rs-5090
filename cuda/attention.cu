@@ -611,7 +611,9 @@ __global__ void __launch_bounds__(256, 2) gqa_flash_decode_q16_wmma_kernel(
     const int max_k = pos0 + n_r;
     const int min_k = (window_size > 0) ? max(0, pos0 - window_size + 1) : 0;
     const int total_k = max_k - min_k;
-    const int k_per_split = (total_k + num_splits - 1) / num_splits;
+    // Keep full tiles on fixed boundaries as a short prefix grows.
+    // Extra splits return zero mass. Larger contexts still cover every key.
+    const int k_per_split = max(FA2_TK, (total_k + num_splits - 1) / num_splits);
     const int s_k_start = min_k + split_id * k_per_split;
     const int s_k_end = min(max_k, s_k_start + k_per_split);
 

@@ -4,7 +4,7 @@ use crate::basalt_loader::BasaltMmap;
 use crate::chat::{
     ChatRenderer, GlimmerParser, ParseEvent, ParsedToolCall, forced_tool_opening, normalize_tools,
 };
-use crate::dflash::{DFLASH_BLOCK, DFlashDrafter};
+use crate::dflash::{DFLASH_BLOCK, DFlashDrafter, Proposal};
 use crate::engine::{GlimmerEngine, PrecisionMode};
 use crate::tokenizer::{BpeTokenizer, StreamDetokenizer};
 use axum::Router;
@@ -45,6 +45,8 @@ pub struct BudgetTiming {
     transition_ms: f64,
     header_tokens: usize,
     tree_windows: usize,
+    retry_windows: usize,
+    retry_accepted: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -111,6 +113,7 @@ struct GenRequest {
     tools: Vec<JsonValue>,
     parse_chat: bool,
     answer_tree: bool,
+    retry_draft: bool,
     tx: mpsc::UnboundedSender<StreamMsg>,
 }
 
@@ -158,6 +161,7 @@ fn unix_now() -> u64 {
 
 struct SlotCache {
     tokens: Vec<i32>,
+    allow_retry: bool,
     in_use: bool,
 }
 
@@ -174,6 +178,7 @@ struct ActiveReq {
     generated_count: usize,
     windows: usize,
     budget: Option<BudgetTiming>,
+    retry_tokens: Vec<i32>,
     draft_offered: usize,
     draft_accepted: usize,
     detok: StreamDetokenizer,
@@ -181,6 +186,17 @@ struct ActiveReq {
     raw_accum: String,
     has_tool_calls: bool,
     finished: Option<String>,
+}
+
+// Never use a slot's old continuation unless the new request has
+// independently reproduced its entire prefix, including the handoff.
+// The last token of the prefix is the still-unprocessed anchor.
+fn retry_block(previous: &[i32], prefix: &[i32]) -> Option<[i32; DFLASH_BLOCK]> {
+    let start = prefix.len().checked_sub(1)?;
+    let block = previous.get(start..start + DFLASH_BLOCK)?;
+    previous
+        .starts_with(prefix)
+        .then(|| block.try_into().unwrap())
 }
 
 impl ActiveReq {
@@ -356,6 +372,7 @@ fn allocate_slots(slots: &mut [SlotCache], prompt: &[i32], span: usize) -> Optio
                 slots[i].in_use = true;
                 if i != base {
                     slots[i].tokens.clear();
+                    slots[i].allow_retry = false;
                 }
             }
             let prev_len = slots[base].tokens.len();
@@ -430,6 +447,7 @@ fn engine_worker_loop(
         .map(|_| SlotCache {
             tokens: Vec::new(),
             in_use: false,
+            allow_retry: false,
         })
         .collect();
     let mut pending: VecDeque<GenRequest> = VecDeque::new();
@@ -526,6 +544,22 @@ fn engine_worker_loop(
                 );
                 let prompt_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
+                let previous = &slots[base_slot].tokens;
+                let allow_retry = cfg.reserve_answer
+                    && req.retry_draft
+                    && req.answer_tree
+                    && req.parse_chat
+                    && req.tools.is_empty()
+                    && req.prompt_ids.len() < crate::engine::SLIDING_WINDOW;
+                let retry_tokens = if allow_retry
+                    && slots[base_slot].allow_retry
+                    && previous.starts_with(&req.prompt_ids)
+                {
+                    previous[..previous.len().min(crate::engine::SLIDING_WINDOW)].to_vec()
+                } else {
+                    Vec::new()
+                };
+                slots[base_slot].allow_retry = allow_retry;
                 slots[base_slot].tokens.clear();
                 slots[base_slot].tokens.extend_from_slice(&req.prompt_ids);
 
@@ -546,6 +580,7 @@ fn engine_worker_loop(
                     generated_count: 0,
                     windows: 0,
                     budget: None,
+                    retry_tokens,
                     draft_offered: 0,
                     draft_accepted: 0,
                     detok,
@@ -594,6 +629,14 @@ fn engine_worker_loop(
         let max_kv_len = active.iter().map(|a| a.cur_pos).max().unwrap_or(0) + DFLASH_BLOCK;
 
         let tree = cfg.reserve_answer && active.len() == 1 && active[0].use_answer_tree(max_kv_len);
+        let proposal = if !tree {
+            Proposal::Linear
+        } else {
+            let a = &active[0];
+            a.budget
+                .and_then(|_| retry_block(&a.retry_tokens, &slots[a.base_slot].tokens))
+                .map_or(Proposal::Tree, Proposal::Retry)
+        };
         let committed_batch = df.step_mega_batch(
             eng,
             &seq_ids,
@@ -603,7 +646,7 @@ fn engine_worker_loop(
             max_kv_len,
             PrecisionMode::FullW4A4,
             true,
-            tree,
+            proposal,
         );
         active_set_dirty = false;
 
@@ -612,8 +655,15 @@ fn engine_worker_loop(
             let a = &mut active[i];
             let n_commit = committed.len();
             a.windows += 1;
-            if let (true, Some(budget)) = (tree, a.budget.as_mut()) {
-                budget.tree_windows += 1;
+            if let Some(budget) = a.budget.as_mut() {
+                match proposal {
+                    Proposal::Tree => budget.tree_windows += 1,
+                    Proposal::Retry(_) => {
+                        budget.retry_windows += 1;
+                        budget.retry_accepted += n_commit - 1;
+                    }
+                    Proposal::Linear => {}
+                }
             }
             a.draft_offered += DFLASH_BLOCK - 1;
             a.draft_accepted += n_commit.saturating_sub(1);
@@ -660,6 +710,8 @@ fn engine_worker_loop(
                     transition_ms: start.elapsed().as_secs_f64() * 1000.0,
                     header_tokens: answer_header.len(),
                     tree_windows: 0,
+                    retry_windows: 0,
+                    retry_accepted: 0,
                 });
                 a.cur_pos += delta.len();
                 for &id in &answer_header {
@@ -742,6 +794,7 @@ fn handle_cmd(
             *gpu = None;
             for s in slots.iter_mut() {
                 s.tokens.clear();
+                s.allow_retry = false;
                 s.in_use = false;
             }
             metrics.loaded.store(false, Ordering::SeqCst);
@@ -1232,6 +1285,10 @@ async fn handle_chat_completions(
         stop_strings,
         tools,
         parse_chat: true,
+        retry_draft: req
+            .get("retry_draft")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false),
         answer_tree: req
             .get("answer_tree")
             .and_then(JsonValue::as_bool)
@@ -1511,6 +1568,7 @@ async fn handle_completions(
             tools: Vec::new(),
             parse_chat: false,
             answer_tree: false,
+            retry_draft: false,
             tx,
         }))
         .is_err()
@@ -1771,6 +1829,10 @@ async fn handle_anthropic_messages(
             stop_strings,
             tools,
             parse_chat: true,
+            retry_draft: req
+                .get("retry_draft")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
             answer_tree: req
                 .get("answer_tree")
                 .and_then(JsonValue::as_bool)
@@ -1945,4 +2007,23 @@ pub fn run_server(cfg: ServerConfig) {
             .await
             .expect("axum serve");
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retries_require_a_complete_block_and_identical_history() {
+        let history: Vec<i32> = (0..32).collect();
+        assert!(retry_block(&history, &[]).is_none());
+        assert!(retry_block(&history, &history[..18]).is_none());
+        let prefix = &history[..17];
+        assert_eq!(retry_block(&history, prefix).unwrap(), history[16..]);
+        for i in 0..prefix.len() {
+            let mut altered = prefix.to_vec();
+            altered[i] += 1;
+            assert!(retry_block(&history, &altered).is_none());
+        }
+    }
 }

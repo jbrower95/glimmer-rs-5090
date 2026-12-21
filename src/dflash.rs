@@ -21,6 +21,14 @@ pub const DFLASH_WINDOW: usize = 2048;
 pub const DFLASH_SEL_RANK: usize = 256;
 pub const DFLASH_SEL_TOPK: usize = 16;
 
+#[derive(Clone, Copy)]
+pub enum Proposal {
+    Linear,
+    Tree,
+    // Anchor followed by untrusted guesses. Use ordinary linear target verification.
+    Retry([i32; DFLASH_BLOCK]),
+}
+
 pub struct DFlashLayerWeights {
     pub attn_norm: DevBuf,
     pub post_attn_norm: DevBuf,
@@ -924,7 +932,6 @@ impl DFlashDrafter {
 
     /// Execute or capture+execute ONE unified Zero-Sync Single-Mega-Graph:
     ///   prep -> draft (into eng.d_token_ids) -> target_verify -> gpu_accept -> ingest_taps!
-    /// Eliminates BOTH CPU-GPU syncs, ALL D2H/H2D token roundtrips, and ALL pageable staging!
     pub fn run_mega_window(
         &mut self,
         eng: &GlimmerEngine,
@@ -932,8 +939,16 @@ impl DFlashDrafter {
         max_kv_len: usize,
         verify_prec: PrecisionMode,
         draft_w4a4: bool,
-        tree: bool,
+        proposal: Proposal,
     ) {
+        // The graph reads the same input buffer on each launch. Stage new
+        // guesses on its stream *before* launch, never during capture.
+        let tree = matches!(proposal, Proposal::Tree);
+        let retry = matches!(proposal, Proposal::Retry(_));
+        if let Proposal::Retry(ref rows) = proposal {
+            assert_eq!(b, 1);
+            eng.d_token_ids.copy_from_slice_async(rows, eng.stream);
+        }
         if tree {
             assert!(b == 1 && eng.kv_is_int8 && max_kv_len <= crate::engine::SLIDING_WINDOW);
             self.tree_kv.get_or_insert_with(|| {
@@ -950,13 +965,23 @@ impl DFlashDrafter {
             });
         }
         let total_m = b * DFLASH_BLOCK;
-        let sg = eng.choose_splits(b, total_m, max_kv_len);
-        let ss = eng.choose_splits(b, total_m, max_kv_len.min(crate::engine::SLIDING_WINDOW));
+        let (sg, ss) = if tree || retry {
+            // One 64-key tile per split, rounded up for graph reuse. Keep
+            // fused merge/gate/FP4 packing even for a short prefix. Both
+            // attention types see the same prefix before the ring wraps.
+            assert!(max_kv_len <= crate::engine::SLIDING_WINDOW);
+            let splits = max_kv_len.div_ceil(64).next_power_of_two().max(8);
+            assert!(splits <= eng.max_splits);
+            (splits, splits)
+        } else {
+            (eng.choose_splits(b, total_m, max_kv_len),
+             eng.choose_splits(b, total_m, max_kv_len.min(crate::engine::SLIDING_WINDOW)))
+        };
         let prec_id = (match verify_prec {
             PrecisionMode::W4A16 => 0u8,
             PrecisionMode::HybridMlpFp4 => 1u8,
             PrecisionMode::FullW4A4 => 2u8,
-        }) | (if draft_w4a4 { 16u8 } else { 0u8 }) | ((tree as u8) << 5);
+        }) | (if draft_w4a4 { 16u8 } else { 0u8 }) | ((tree as u8) << 5) | ((retry as u8) << 6);
         let key = (b, sg, ss, prec_id);
 
         if let Some(&exec) = self.mega_graphs.get(&key) {
@@ -983,7 +1008,9 @@ impl DFlashDrafter {
                     eng.stream,
                 );
             }
-            this.draft_blocks_body_into(eng, b, draft_w4a4, eng.d_token_ids.ptr as *mut i32, tree);
+            if !retry {
+                this.draft_blocks_body_into(eng, b, draft_w4a4, eng.d_token_ids.ptr as *mut i32, tree);
+            }
             eng.run_decode_body(total_m, b, sg, ss, verify_prec, true);
 
             // DUAL-STREAM OVERLAPPED TAP PROJECTION (Experiment 12):
@@ -1279,7 +1306,7 @@ impl DFlashDrafter {
     }
 
     /// Execute one lockstep Zero-Sync Mega-Graph speculative decode window across `b` active slots.
-    /// When `seed_state == false`, zero H2D copies occur (GPU-resident anchors & ctx_lens advance in place!).
+    /// Only retries supply draft tokens from the host. Anchors and lengths advance on the GPU.
     pub fn step_mega_batch(
         &mut self,
         eng: &GlimmerEngine,
@@ -1290,7 +1317,7 @@ impl DFlashDrafter {
         max_kv_len: usize,
         verify_prec: PrecisionMode,
         draft_w4a4: bool,
-        tree: bool,
+        proposal: Proposal,
     ) -> Vec<Vec<i32>> {
         let b = seq_ids.len();
         assert!(b >= 1 && b <= self.max_batch);
@@ -1299,7 +1326,10 @@ impl DFlashDrafter {
             self.d_anchors.copy_from_slice_async(anchors, eng.stream);
             self.d_block_ctx_lens.copy_from_slice_async(ctx_lens, eng.stream);
         }
-        self.run_mega_window(eng, b, max_kv_len, verify_prec, draft_w4a4, tree);
+        if let Proposal::Retry(ref rows) = proposal {
+            assert_eq!(anchors, &[rows[0]]);
+        }
+        self.run_mega_window(eng, b, max_kv_len, verify_prec, draft_w4a4, proposal);
         unsafe {
             cuda_check(
                 cudaMemcpyAsync(
@@ -1428,7 +1458,7 @@ impl DFlashDrafter {
 
         let t_dec = Instant::now();
         while generated.len() < max_new_tokens {
-            self.run_mega_window(eng, 1, cur_pos + DFLASH_BLOCK, verify_prec, draft_w4a4, false);
+            self.run_mega_window(eng, 1, cur_pos + DFLASH_BLOCK, verify_prec, draft_w4a4, Proposal::Linear);
             unsafe {
                 cuda_check(
                     cudaMemcpyAsync(
@@ -1574,7 +1604,7 @@ impl DFlashDrafter {
                 accepted = 0;
             }
             let max_kv = ctx_lens.iter().copied().max().unwrap_or(0) as usize + DFLASH_BLOCK;
-            self.run_mega_window(eng, b, max_kv, verify_prec, true, false);
+            self.run_mega_window(eng, b, max_kv, verify_prec, true, Proposal::Linear);
             unsafe {
                 cuda_check(
                     cudaMemcpyAsync(

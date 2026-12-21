@@ -753,7 +753,7 @@ __global__ void dflash_candidate_select_kernel(
         if (k == pos - 1 && lane < 16) {
             float score = scores[lane];
             if (Tree) {
-                score *= 0.45f;
+                score *= 0.50f;
                 float peak = score;
 #pragma unroll
                 for (int off = 8; off; off >>= 1)
@@ -762,7 +762,8 @@ __global__ void dflash_candidate_select_kernel(
 #pragma unroll
                 for (int off = 8; off; off >>= 1)
                     sum += __shfl_xor_sync(0xffffu, sum, off);
-                score = prefix + (score - peak) - __logf(sum);
+                // Compensate for the cumulative penalty on longer paths.
+                score = prefix + (score - peak) - __logf(sum) + 0.35f;
             }
             pending = score;
         }

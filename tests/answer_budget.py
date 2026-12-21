@@ -30,6 +30,17 @@ class BudgetTest(unittest.TestCase):
         self.assertGreater(self.complete()["tree_windows"], 0)
         self.assertEqual(self.complete(answer_tree=False)["tree_windows"], 0)
 
+    def test_retry_requires_two_opt_ins(self):
+        self.assertEqual(self.complete()["retry_windows"], 0)
+        first = self.complete(retry_draft=True)
+        self.assertEqual(first["retry_windows"], 0)
+        retry = self.complete(retry_draft=True)
+        self.assertGreater(retry["retry_windows"], 0)
+        self.assertLessEqual(retry["retry_accepted"], retry["retry_windows"] * 15)
+        self.assertEqual(retry["tokens_before"], first["tokens_before"])
+        self.assertEqual(self.complete("At sunrise. ", retry_draft=True)["retry_windows"], 0)
+        self.assertEqual(self.complete(answer_tree=False, retry_draft=True)["retry_windows"], 0)
+
     def test_long_context(self):
         prefix = "Background details follow. " + "The waves were calm. " * 500 + "\n"
         self.assertEqual(self.complete(prefix)["tree_windows"], 0)

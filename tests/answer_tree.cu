@@ -39,9 +39,9 @@ int main() {
     auto vs = buffer<__half>(slots * cap * 4);
     auto q = buffer<__half>(rows * 4096);
     auto out = buffer<__nv_bfloat16>(rows * 4096);
-    auto tmp = buffer<float>(rows * 4096 * 4);
-    auto m = buffer<float>(rows * 32 * 4);
-    auto l = buffer<float>(rows * 32 * 4);
+    auto tmp = buffer<float>(rows * 4096 * 8);
+    auto m = buffer<float>(rows * 32 * 8);
+    auto l = buffer<float>(rows * 32 * 8);
     auto seq = buffer<int>(1), offset = buffer<int>(1), length = buffer<int>(1 + rows);
     // An irregular path with overlapping move destinations (e.g. 2 -> 1, 3 -> 2).
     constexpr int parent[] = {-1,0,0,2,3,1,4,6,7,8,2,5,6,3,0,10};
@@ -64,7 +64,7 @@ int main() {
                 v[(cap + start + i) * 256 + h * 128 + i] = 1;
         for (bool tree : {false, true}) {
             *length = tree ? answer_tree::tagged_length : rows;
-            for (int splits : {1, 4}) {
+            for (int splits : {1, 4, 8}) {
                 int err = glimmer_gqa_decode_flash(q, k, v, ks, vs, seq, offset, length,
                     pos, 1, rows, tmp, m, l, out, splits, cap, cap, 1, 1, nullptr);
                 assert(err == 0);
@@ -161,6 +161,23 @@ int main() {
             const int cell = cap + taps[i];
             assert(k[cell * 256] == i && v[cell * 256 + 255] == 40 + i);
             assert(layers->ks[cell] == 80 + i && layers->vs[cell] == 120 + i);
+        }
+    }
+    // The retry path supplies an untrusted linear draft. A mismatch at
+    // any position must emit the target's bonus and invalidate the tail.
+    for (int n = 0; n < rows; ++n) {
+        *pos = 199;
+        for (int i = 0; i < rows; ++i) {
+            draft[i] = 10 + i;
+            target[i] = i == n ? 101 : 11 + i;
+        }
+        glimmer_dflash_mega_accept(draft, target, anchor, pos, taps, count, tokens,
+                                   1, nullptr, 0, seq, length, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        assert(*count == n + 1 && *pos == 200 + n && *anchor == 101);
+        for (int i = 0; i < rows; ++i) {
+            assert(taps[i] == (i <= n ? 199 + i : -1));
+            if (i <= n) assert(tokens[i] == target[i]);
         }
     }
     puts("Verified linear and tree attention, all 16 paths, tap positions and KV promotion.");
