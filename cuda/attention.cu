@@ -617,6 +617,18 @@ __global__ void __launch_bounds__(256, 2) gqa_flash_decode_q16_wmma_kernel(
     const int s_k_start = min_k + split_id * k_per_split;
     const int s_k_end = min(max_k, s_k_start + k_per_split);
 
+    // The graph can have more splits than the current prefix needs.
+    // Zero probability mass is sufficient. Neither merge reads O then.
+    if (num_splits > 1 && s_k_start >= s_k_end) {
+        for (int r = threadIdx.x >> 3; r < n_r; r += 32) {
+            const size_t idx = ((size_t)(q_off + r) * num_splits + split_id) * 32
+                             + kv_h * 16 + q_half * 8 + (threadIdx.x & 7);
+            partial_m[idx] = -1e30f;
+            partial_l[idx] = 0.0f;
+        }
+        return;
+    }
+
     __shared__ __half s_K[FA2_TK * FA2_STRIDE];
     __shared__ __half s_V[FA2_TK * FA2_STRIDE];
 
@@ -811,13 +823,11 @@ __global__ void __launch_bounds__(256, 2) gqa_flash_decode_q16_wmma_kernel(
                 partial_m[ml_idx0] = m0;
                 partial_l[ml_idx0] = l0;
             }
-            float* dst0 = partial_o + ml_idx0 * 128;
+            // O is already packed FP16 from MMA. Store it without expanding
+            // to float, then widen once during the split reduction.
+            auto* dst = reinterpret_cast<uint32_t*>(partial_o) + ml_idx0 * 64;
 #pragma unroll
-            for (int d = 0; d < 16; ++d) {
-                float2 f = __half22float2(*reinterpret_cast<__half2*>(&O[d][0]));
-                dst0[d * 8 + t_lane * 2]     = f.x;
-                dst0[d * 8 + t_lane * 2 + 1] = f.y;
-            }
+            for (int d = 0; d < 16; ++d) dst[d * 4 + t_lane] = O[d][0];
         }
         if (r1 < n_r) {
             const size_t ml_idx1 = ((size_t)(q_off + r1) * num_splits + split_id) * 32 + q_h;
@@ -825,13 +835,11 @@ __global__ void __launch_bounds__(256, 2) gqa_flash_decode_q16_wmma_kernel(
                 partial_m[ml_idx1] = m1;
                 partial_l[ml_idx1] = l1;
             }
-            float* dst1 = partial_o + ml_idx1 * 128;
+            // O is already packed FP16 from MMA. Store it without expanding
+            // to float, then widen once during the split reduction.
+            auto* dst = reinterpret_cast<uint32_t*>(partial_o) + ml_idx1 * 64;
 #pragma unroll
-            for (int d = 0; d < 16; ++d) {
-                float2 f = __half22float2(*reinterpret_cast<__half2*>(&O[d][1]));
-                dst1[d * 8 + t_lane * 2]     = f.x;
-                dst1[d * 8 + t_lane * 2 + 1] = f.y;
-            }
+            for (int d = 0; d < 16; ++d) dst[d * 4 + t_lane] = O[d][1];
         }
     }
 }
@@ -1013,6 +1021,7 @@ __global__ void gqa_flash_decode_split_kernel(
 
 // Kernel 3: Merge split-KV partial outputs -> final BF16 [total_q_rows, 32, 128]
 // Grid: (total_q_rows, 32), Threads: 128
+template <bool Packed>
 __global__ void gqa_flash_decode_merge_kernel(
     const float* __restrict__ partial_o,
     const float* __restrict__ partial_m,
@@ -1039,7 +1048,10 @@ __global__ void gqa_flash_decode_merge_kernel(
             float ms = partial_m[ml_idx];
             float w = __expf(ms - m_max);
             l_sum += ls * w;
-            o_acc += partial_o[ml_idx * 128 + d] * w;
+            const size_t index = ml_idx * 128 + d;
+            float value = Packed ? __half2float(reinterpret_cast<const __half*>(partial_o)[index])
+                                 : partial_o[index];
+            o_acc += value * w;
         }
     }
     float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
@@ -1049,6 +1061,7 @@ __global__ void gqa_flash_decode_merge_kernel(
 // Kernel 3b: FUSED Split-KV Merge + Attention Output Gate (sigmoid) + NVFP4 Quantization!
 // Eliminates 52 launches/step AND 52 full writes+reads of d_attn_out[M, 4096]!
 // Grid: (M_pad, 32), Threads: 128 (8 exact 16-elem NVFP4 groups per block, zero smem!)
+template <bool Packed, int Splits = 0>
 __global__ void gqa_merge_gate_to_nvfp4_kernel(
     const float* __restrict__ partial_o,
     const float* __restrict__ partial_m,
@@ -1075,6 +1088,7 @@ __global__ void gqa_merge_gate_to_nvfp4_kernel(
         return;
     }
 
+    if constexpr (Splits) num_splits = Splits;
     float m_max = -1e30f;
     for (int s = 0; s < num_splits; ++s) {
         float ms = partial_m[((size_t)row * num_splits + s) * 32 + q_h];
@@ -1090,7 +1104,10 @@ __global__ void gqa_merge_gate_to_nvfp4_kernel(
             float ms = partial_m[ml_idx];
             float w = __expf(ms - m_max);
             l_sum += ls * w;
-            o_acc += partial_o[ml_idx * 128 + d] * w;
+            const size_t index = ml_idx * 128 + d;
+            float value = Packed ? __half2float(reinterpret_cast<const __half*>(partial_o)[index])
+                                 : partial_o[index];
+            o_acc += value * w;
         }
     }
     float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
@@ -1432,7 +1449,10 @@ int glimmer_gqa_decode_flash_ex(
     if (num_splits > 1) {
         if (qgkv_bf16 && act_codes && act_scales) {
             dim3 mgrid(m_pad, 32);
-            gqa_merge_gate_to_nvfp4_kernel<<<mgrid, 128, 0, stream>>>(
+            auto merge = total_q_rows == batch_size ? gqa_merge_gate_to_nvfp4_kernel<false>
+                       : num_splits == 8 ? gqa_merge_gate_to_nvfp4_kernel<true, 8>
+                                         : gqa_merge_gate_to_nvfp4_kernel<true>;
+            merge<<<mgrid, 128, 0, stream>>>(
                 partial_o, partial_m, partial_l,
                 reinterpret_cast<const __nv_bfloat16*>(qgkv_bf16),
                 reinterpret_cast<uint8_t*>(act_codes),
@@ -1441,7 +1461,9 @@ int glimmer_gqa_decode_flash_ex(
             );
         } else {
             dim3 mgrid(total_q_rows, 32);
-            gqa_flash_decode_merge_kernel<<<mgrid, 128, 0, stream>>>(
+            auto merge = total_q_rows == batch_size ? gqa_flash_decode_merge_kernel<false>
+                                                      : gqa_flash_decode_merge_kernel<true>;
+            merge<<<mgrid, 128, 0, stream>>>(
                 partial_o, partial_m, partial_l,
                 reinterpret_cast<__nv_bfloat16*>(final_out_bf16),
                 num_splits

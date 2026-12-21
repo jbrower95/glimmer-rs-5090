@@ -97,6 +97,54 @@ int main() {
         }
     }
 
+    // Fused and unfused reductions must interpret the packed scratch
+    // identically. Include empty splits with stale data from the last call.
+    constexpr int splits = 8;
+    auto expanded = buffer<float>(rows * 4096 * splits);
+    auto gate = buffer<__nv_bfloat16>(rows * GLIMMER_QGKV_DIM);
+    auto ref_codes = buffer<uint8_t>(rows * 2048);
+    auto ref_scales = buffer<uint8_t>(128 * 256);
+    auto got_codes = buffer<uint8_t>(rows * 2048);
+    auto got_scales = buffer<uint8_t>(128 * 256);
+    for (int i = 0; i < rows * GLIMMER_QGKV_DIM; ++i)
+        gate[i] = __float2bfloat16(float(i % 17 - 8) / 4);
+    for (int start : {4210, 63, 246, 0}) {
+        *pos = start;
+        for (int i = 0; i < slots * cap * 256; ++i)
+            v[i] = (i * 11 + i / 256) % 17 - 8;
+        for (int n : {1, 16, rows}) {
+            *length = n == rows ? answer_tree::tagged_length : n;
+            assert(!glimmer_gqa_decode_flash_ex(q, k, v, ks, vs, seq, offset, length,
+                pos, 1, n, tmp, m, l, out, gate, got_codes, got_scales, n, .02f,
+                splits, cap, window, 1, 1, nullptr));
+            CUDA_CHECK(cudaDeviceSynchronize());
+            for (int i = 0; i < n * 4096 * splits; ++i)
+                expanded[i] = n == 1 ? tmp[i] : __half2float(reinterpret_cast<__half*>(tmp)[i]);
+            gqa_merge_gate_to_nvfp4_kernel<false><<<dim3(n, 32), 128>>>(
+                expanded, m, l, gate, ref_codes, ref_scales, n, n, splits, .02f);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            assert(!std::memcmp(ref_codes, got_codes, n * 2048));
+            assert(!std::memcmp(ref_scales, got_scales, 128 * 256));
+        }
+    }
+
+    // Uniform attention over 16 draft tokens and 16 context tokens.
+    // Different values in every lane exercise both halves of every pair.
+    auto block = buffer<__half>(16 * 1024);
+    auto values = buffer<__half>(16 * 1024);
+    for (int i = 0; i < 16 * 1024; ++i)
+        values[i] = __float2half(float(i % 128 - 64 + (i / 128) % 8));
+    *seq = 0;
+    *pos = 16;
+    for (int ns : {1, 4, 16}) {
+        assert(!glimmer_dflash_block_attn(q, block, values, block, values, seq, pos,
+            tmp, m, l, out, 1, ns, 16, 2048, nullptr));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        for (int i = 0; i < 16 * 4096; ++i)
+            assert(__bfloat162float(out[i]) == float(i % 128 - 64 + (i / 512) % 8));
+    }
+    *seq = 1;
+
     // Equal scores break ties by shortlist order. Distinct rows at each
     // depth make querying the physical row instead of depth observable.
     auto ids = buffer<int>(DFLASH_BLOCK_SIZE * 16);

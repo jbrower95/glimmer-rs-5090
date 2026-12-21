@@ -531,14 +531,12 @@ __global__ void __launch_bounds__(128, 2) dflash_block_attn_wmma_split_kernel(
             partial_m[ml_idx0] = m0; partial_l[ml_idx0] = l0;
             partial_m[ml_idx1] = m1; partial_l[ml_idx1] = l1;
         }
-        float* dst0 = partial_o + ml_idx0 * 128;
-        float* dst1 = partial_o + ml_idx1 * 128;
+        // Preserve the MMA result as pairs of FP16 values until the merge.
+        auto* packed = reinterpret_cast<uint32_t*>(partial_o);
 #pragma unroll
         for (int d = 0; d < 16; ++d) {
-            float2 f0 = __half22float2(*reinterpret_cast<__half2*>(&O[d][0]));
-            float2 f1 = __half22float2(*reinterpret_cast<__half2*>(&O[d][1]));
-            dst0[d * 8 + t_lane * 2] = f0.x; dst0[d * 8 + t_lane * 2 + 1] = f0.y;
-            dst1[d * 8 + t_lane * 2] = f1.x; dst1[d * 8 + t_lane * 2 + 1] = f1.y;
+            packed[ml_idx0 * 64 + d * 4 + t_lane] = O[d][0];
+            packed[ml_idx1 * 64 + d * 4 + t_lane] = O[d][1];
         }
     }
 }
@@ -564,7 +562,7 @@ __global__ void dflash_attn_merge_kernel(
         if (ls > 0.0f) {
             float w = __expf(partial_m[ml_idx] - m_max);
             l_sum += ls * w;
-            o_acc += partial_o[ml_idx * 128 + d] * w;
+            o_acc += __half2float(reinterpret_cast<const __half*>(partial_o)[ml_idx * 128 + d]) * w;
         }
     }
     float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
