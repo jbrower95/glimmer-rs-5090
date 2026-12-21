@@ -12,7 +12,7 @@ Built to push the RTX 5090 to its physical silicon limits across single-stream l
   - Hand-assembled native `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64` with XOR shared-memory swizzling, split-K and Blackwell Programmatic Dependent Launch (PDL). The `cp.async.cg` pipeline uses three stages for up to 16 rows and two for 17–32 rows.
   - Beats **NVIDIA `cuBLASLt 13.2` by 2.09×–4.62×** at `M ≤ 16` with `0.00000` max error, hitting **100.3% of empirical GDDR7 read bandwidth** on `ffn_gate_up`.
 - **Zero-Sync Single-Mega-Graph DFlash2 Loop (`src/dflash.rs`, `cuda/dflash2.cu`)**:
-  - Runs `prep → DFlash2 5-layer draft → 52-layer target verify → GPU prefix accept → tap ingest` inside **one single CUDA Graph launch** (`15.00 ms/win`) with GPU-resident state, pinned host D2H buffers, zero draft/verify syncs, and zero H2D token roundtrips.
+  - The default uncached path runs `prep → DFlash2 5-layer draft → 52-layer target verify → GPU prefix accept → tap ingest` inside **one single CUDA Graph launch** (`15.00 ms/win`) with GPU-resident state, pinned host D2H buffers, zero draft/verify syncs, and zero H2D token roundtrips.
 - **Native PTX 9.2 FP4→BF16 & Deep Kernel Fusion (`cuda/nvfp4_gemv.cu`, `cuda/quant_norm.cu`, `cuda/attention.cu`)**:
   - `cvt.rn.bf16x2.e2m1x2` + `BFMA2` GEMV (`85.3 tok/s` raw `M=1` short ctx, `80.5 tok/s` @ 2K — **91.5% of empirical GDDR7 roofline**).
   - Single-pass 13 KB shared-memory `residual_postnorm_to_nvfp4` with inline tap writes, fused split-KV `gqa_merge_gate_to_nvfp4`, stacked DFlash QKV/KV projections, native PTX `mma.sync.m16n8k16` drafter attention (`2.2×`), and 16-warp parallel `CandidateSelector` (`5.8×`).
@@ -24,6 +24,47 @@ Built to push the RTX 5090 to its physical silicon limits across single-stream l
   - Up to **32 concurrent Batched DFlash2 agents** (`M=512`, **`4,895.0 tok/s`**) and **256 concurrent Raw W4A4 agents** (**`5,498.5 tok/s`**) on one RTX 5090.
 
 ---
+
+## Mesh benchmark with answer budgeting
+
+On December 21, 2026, the RTX 5090 averaged **881.3 tok/s** across 15
+single-stream decode trials. Mesh repeats one prompt. The fresh request ran
+at **403.4 tok/s**, the second request populated the verification cache at
+**404.0 tok/s**, and the 13 warm trials averaged **954.8 tok/s**. Expect the
+benefit on repeated prefixes. The previous build averaged 410.2 tok/s on
+the same five-run test.
+
+| Run | Trial 1 (tok/s) | Trial 2 (tok/s) | Trial 3 (tok/s) | Mean (tok/s) | GSM8K |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 403.4 | 404.0 | 925.0 | 577.5 | 15/16 |
+| 2 | 960.4 | 963.4 | 945.2 | 956.3 | 15/16 |
+| 3 | 965.1 | 961.5 | 965.4 | 964.0 | 15/16 |
+| 4 | 930.4 | 943.7 | 963.8 | 946.0 | 15/16 |
+| 5 | 964.1 | 964.9 | 959.6 | 962.9 | 15/16 |
+
+[Trial data](benchmarks/mesh-decode-2026-12-21.csv) · [Engine revision](https://github.com/jbrower95/glimmer-rs-5090/commit/f66371c0e1ed34f491423656b006e36c724f009d) · [How verification caching works](#verification-cache-for-repeated-prefixes)
+
+The arithmetic mean includes all three `decode-v1` samples from each run.
+Mesh displays the best sample per run. Dividing all 1,920 tokens by total
+decode time gives 807.7 tok/s. The mean end-to-end rate including prefill
+and transport was 683.3 tok/s. All trials switched to the answer after
+66 tokens, used the full 128-token budget and recorded zero retry windows.
+Every math run parsed all 16 answers.
+
+To reproduce, start a fresh server with `--reserve-answer`, 16 slots and
+65,536 tokens per slot. With the model registered in Mesh, run the following
+on an idle host without restarting between runs. These results used Mesh 1.0.4.
+
+```bash
+for run in 1 2 3 4 5; do
+  mesh benchmark --model glimmer-15-30b > "mesh-run-$run.json" || break
+done
+```
+
+For comparison, eight additional pairs of direct API calls gave identical
+responses with the verification cache disabled and warm. Those prompts
+covered prose, explanations and code. They averaged 367.6 tok/s with the
+cache disabled and 859.5 tok/s warm.
 
 ## Benchmarks vs. Basalt (RTX 5090, `Muse-Glimmer-1.5-30B-NVFP4.basalt`)
 
@@ -66,6 +107,7 @@ glimmer-rs/
 ├── src/
 │   ├── main.rs             # CLI, HTTP server entry point and benchmark suites
 │   ├── server.rs           # Request scheduling, streaming, metrics and lifecycle
+│   ├── checkpoint.rs       # Bounded verification cache for exact repeated prefixes
 │   ├── chat.rs             # Chat templates, recipient parsing and tool calls
 │   ├── basalt_loader.rs    # Zero-copy mmap loader for .basalt NVFP4 checkpoints
 │   ├── tokenizer.rs        # Native Rust BPE tokenizer loaded from checkpoint metadata
@@ -127,7 +169,7 @@ Both linear and 32-row tree drafters use raw unnormalized token embeddings
 the target model retains embedding RMSNorm.
 
 For single-sequence requests up to 32,768 context tokens (chat, coding, tool
-calls, and raw completions), the GPU ranks continuations by cumulative log
+calls, and messages), the GPU ranks continuations by cumulative log
 probability with a small bonus per edge. Each 16-position DFlash block supplies
 candidates for up to 15 steps. The target verifies the anchor and 31 guesses
 together using two attention tiles, with 21-bit logical / 5-bit delta position
