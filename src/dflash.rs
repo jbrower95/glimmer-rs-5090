@@ -41,6 +41,8 @@ pub struct DFlashLayerWeights {
 }
 
 pub struct DFlashDrafter {
+    // The graph holds pointers to this engine's INT8 KV planes.
+    tree_kv: Option<DevBuf>,
     pub fc: Vec<Nvfp4Matrix>, // 5 x [6656, 6656]
     pub hidden_norm: DevBuf,
     pub final_norm: DevBuf,
@@ -218,6 +220,7 @@ impl DFlashDrafter {
             cuda_check(cudaEventCreate(&mut ev_aux_done), "ev_aux_done");
         }
         let d = Self {
+            tree_kv: None,
             fc,
             hidden_norm,
             final_norm,
@@ -586,7 +589,7 @@ impl DFlashDrafter {
         out
     }
 
-    fn draft_blocks_body_into(&self, eng: &GlimmerEngine, b: usize, use_w4a4: bool, out_draft_ptr: *mut i32) {
+    fn draft_blocks_body_into(&self, eng: &GlimmerEngine, b: usize, use_w4a4: bool, out_draft_ptr: *mut i32, tree: bool) {
         let m = b * DFLASH_BLOCK;
 
         // 1. Embed block tokens via target's embedding + weightless RMSNorm
@@ -892,13 +895,14 @@ impl DFlashDrafter {
                 self.sel_succ.ptr,
                 out_draft_ptr,
                 b as i32,
+                tree as i32,
                 eng.stream,
             );
         }
     }
 
     fn draft_blocks_body(&self, eng: &GlimmerEngine, b: usize, use_w4a4: bool) {
-        self.draft_blocks_body_into(eng, b, use_w4a4, self.d_out_draft.ptr as *mut i32);
+        self.draft_blocks_body_into(eng, b, use_w4a4, self.d_out_draft.ptr as *mut i32, false);
     }
 
     /// Execute or capture+execute ONE unified Zero-Sync Single-Mega-Graph:
@@ -911,7 +915,23 @@ impl DFlashDrafter {
         max_kv_len: usize,
         verify_prec: PrecisionMode,
         draft_w4a4: bool,
+        tree: bool,
     ) {
+        if tree {
+            assert!(b == 1 && eng.kv_is_int8 && max_kv_len <= crate::engine::SLIDING_WINDOW);
+            self.tree_kv.get_or_insert_with(|| {
+                // Same layout as KvPlanes in dflash2.cu. Initialize once before capture.
+                let planes: Vec<[usize; 5]> = eng.kv_layers.iter().map(|kv| [
+                    kv.k_cache.ptr as usize, kv.v_cache.ptr as usize,
+                    kv.k_scales.as_ref().unwrap().ptr as usize,
+                    kv.v_scales.as_ref().unwrap().ptr as usize, kv.cap,
+                ]).collect();
+                let table = DevBuf::alloc(std::mem::size_of_val(planes.as_slice()));
+                table.copy_from_slice_async(&planes, eng.stream);
+                cuda_check(unsafe { cudaStreamSynchronize(eng.stream) }, "tree KV table");
+                table
+            });
+        }
         let total_m = b * DFLASH_BLOCK;
         let sg = eng.choose_splits(b, total_m, max_kv_len);
         let ss = eng.choose_splits(b, total_m, max_kv_len.min(crate::engine::SLIDING_WINDOW));
@@ -919,7 +939,7 @@ impl DFlashDrafter {
             PrecisionMode::W4A16 => 0u8,
             PrecisionMode::HybridMlpFp4 => 1u8,
             PrecisionMode::FullW4A4 => 2u8,
-        }) | (if draft_w4a4 { 16u8 } else { 0u8 });
+        }) | (if draft_w4a4 { 16u8 } else { 0u8 }) | ((tree as u8) << 5);
         let key = (b, sg, ss, prec_id);
 
         if let Some(&exec) = self.mega_graphs.get(&key) {
@@ -942,10 +962,11 @@ impl DFlashDrafter {
                     eng.d_batch_q_lens.ptr as *mut i32,
                     eng.d_batch_q_pos0.ptr as *mut i32,
                     b as i32,
+                    tree as i32,
                     eng.stream,
                 );
             }
-            this.draft_blocks_body_into(eng, b, draft_w4a4, eng.d_token_ids.ptr as *mut i32);
+            this.draft_blocks_body_into(eng, b, draft_w4a4, eng.d_token_ids.ptr as *mut i32, tree);
             eng.run_decode_body(total_m, b, sg, ss, verify_prec, true);
 
             // DUAL-STREAM OVERLAPPED TAP PROJECTION (Experiment 12):
@@ -1048,6 +1069,9 @@ impl DFlashDrafter {
                     this.d_commit_counts.ptr as *mut i32,
                     this.d_commit_tokens.ptr as *mut i32,
                     b as i32,
+                    if tree { this.tree_kv.as_ref().unwrap().ptr } else { std::ptr::null() },
+                    eng.kv_layers.len() as i32,
+                    this.d_block_seq_ids.ptr as *const i32,
                     eng.stream,
                 );
             }
@@ -1143,7 +1167,7 @@ impl DFlashDrafter {
         });
         let t_sel = meas(&|| unsafe {
             glimmer_bf16_gemm(m as i32, DFLASH_SEL_RANK as i32, HIDDEN as i32, self.sel_hidden.ptr, self.d_norm.ptr, self.d_h_proj.ptr, 1.0, 0.0, eng.stream);
-            glimmer_dflash_candidate_select(self.d_anchors.ptr as *const i32, self.d_cand_ids.ptr as *const i32, self.d_cand_scores.ptr as *const f32, self.d_h_proj.ptr, self.sel_pred.ptr, self.sel_succ.ptr, self.d_out_draft.ptr as *mut i32, b as i32, eng.stream);
+            glimmer_dflash_candidate_select(self.d_anchors.ptr as *const i32, self.d_cand_ids.ptr as *const i32, self.d_cand_scores.ptr as *const f32, self.d_h_proj.ptr, self.sel_pred.ptr, self.sel_succ.ptr, self.d_out_draft.ptr as *mut i32, b as i32, 0, eng.stream);
         });
         println!(
             "\n=== DFLASH DRAFT X-RAY (B=1, ctx={}) ===\n  conv(x10): {:.3}ms (tot {:.2}ms)\n  attn(x5) : {:.3}ms (tot {:.2}ms)\n  lm_head  : {:.3}ms\n  topk16   : {:.3}ms\n  selector : {:.3}ms",
@@ -1248,6 +1272,7 @@ impl DFlashDrafter {
         max_kv_len: usize,
         verify_prec: PrecisionMode,
         draft_w4a4: bool,
+        tree: bool,
     ) -> Vec<Vec<i32>> {
         let b = seq_ids.len();
         assert!(b >= 1 && b <= self.max_batch);
@@ -1256,7 +1281,7 @@ impl DFlashDrafter {
             self.d_anchors.copy_from_slice_async(anchors, eng.stream);
             self.d_block_ctx_lens.copy_from_slice_async(ctx_lens, eng.stream);
         }
-        self.run_mega_window(eng, b, max_kv_len, verify_prec, draft_w4a4);
+        self.run_mega_window(eng, b, max_kv_len, verify_prec, draft_w4a4, tree);
         unsafe {
             cuda_check(
                 cudaMemcpyAsync(
@@ -1385,7 +1410,7 @@ impl DFlashDrafter {
 
         let t_dec = Instant::now();
         while generated.len() < max_new_tokens {
-            self.run_mega_window(eng, 1, cur_pos + DFLASH_BLOCK, verify_prec, draft_w4a4);
+            self.run_mega_window(eng, 1, cur_pos + DFLASH_BLOCK, verify_prec, draft_w4a4, false);
             unsafe {
                 cuda_check(
                     cudaMemcpyAsync(
@@ -1531,7 +1556,7 @@ impl DFlashDrafter {
                 accepted = 0;
             }
             let max_kv = ctx_lens.iter().copied().max().unwrap_or(0) as usize + DFLASH_BLOCK;
-            self.run_mega_window(eng, b, max_kv, verify_prec, true);
+            self.run_mega_window(eng, b, max_kv, verify_prec, true, false);
             unsafe {
                 cuda_check(
                     cudaMemcpyAsync(

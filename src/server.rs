@@ -37,6 +37,16 @@ pub struct ServerConfig {
     pub reserve_answer: bool,
 }
 
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub struct BudgetTiming {
+    windows_before: usize,
+    tokens_before: usize,
+    elapsed_ms: f64,
+    transition_ms: f64,
+    header_tokens: usize,
+    tree_windows: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct GenTimings {
     pub prompt_n: usize,
@@ -45,6 +55,7 @@ pub struct GenTimings {
     pub predicted_n: usize,
     pub predicted_ms: f64,
     pub decode_windows: usize,
+    pub budget: Option<BudgetTiming>,
     pub draft_n: usize,
     pub draft_n_accepted: usize,
 }
@@ -74,6 +85,7 @@ impl GenTimings {
             "read_ms": (self.prompt_ms * 10.0).round() / 10.0,
             "read_per_second": (pps * 10.0).round() / 10.0,
             "decode_windows": self.decode_windows,
+            "budget": self.budget,
             "decode_window_tokens": self.predicted_n,
             "draft_n": self.draft_n,
             "draft_n_accepted": self.draft_n_accepted,
@@ -98,6 +110,7 @@ struct GenRequest {
     stop_strings: Vec<String>,
     tools: Vec<JsonValue>,
     parse_chat: bool,
+    answer_tree: bool,
     tx: mpsc::UnboundedSender<StreamMsg>,
 }
 
@@ -160,6 +173,7 @@ struct ActiveReq {
     t_decode_start: Instant,
     generated_count: usize,
     windows: usize,
+    budget: Option<BudgetTiming>,
     draft_offered: usize,
     draft_accepted: usize,
     detok: StreamDetokenizer,
@@ -170,6 +184,20 @@ struct ActiveReq {
 }
 
 impl ActiveReq {
+    fn use_answer_tree(&self, max_kv_len: usize) -> bool {
+        let Some(budget) = self.budget else {
+            return false;
+        };
+        if !self.req.answer_tree || max_kv_len > crate::engine::SLIDING_WINDOW {
+            return false;
+        }
+        // A linear draft can commit up to 16 tokens. Keep that advantage
+        // when a predictable answer consistently fills most of the tree.
+        let after = self.windows - budget.windows_before;
+        let tokens = self.generated_count - budget.tokens_before - budget.header_tokens - 1;
+        after < 3 || tokens < 5 * after
+    }
+
     fn push_token(&mut self, tok: &BpeTokenizer, id: i32, slot_tokens: &mut Vec<i32>) {
         if self.finished.is_some() {
             return;
@@ -270,6 +298,7 @@ impl ActiveReq {
             predicted_n: self.generated_count,
             predicted_ms: self.t_decode_start.elapsed().as_secs_f64() * 1000.0,
             decode_windows: self.windows,
+            budget: self.budget,
             draft_n: self.draft_offered,
             draft_n_accepted: self.draft_accepted,
         };
@@ -519,6 +548,7 @@ fn engine_worker_loop(
                     t_decode_start: Instant::now(),
                     generated_count: 0,
                     windows: 0,
+                    budget: None,
                     draft_offered: 0,
                     draft_accepted: 0,
                     detok,
@@ -566,6 +596,7 @@ fn engine_worker_loop(
         let ctx_lens: Vec<i32> = active.iter().map(|a| a.cur_pos as i32).collect();
         let max_kv_len = active.iter().map(|a| a.cur_pos).max().unwrap_or(0) + DFLASH_BLOCK;
 
+        let tree = active.len() == 1 && active[0].use_answer_tree(max_kv_len);
         let committed_batch = df.step_mega_batch(
             eng,
             &seq_ids,
@@ -575,6 +606,7 @@ fn engine_worker_loop(
             max_kv_len,
             PrecisionMode::FullW4A4,
             true,
+            tree,
         );
         active_set_dirty = false;
 
@@ -583,6 +615,9 @@ fn engine_worker_loop(
             let a = &mut active[i];
             let n_commit = committed.len();
             a.windows += 1;
+            if tree {
+                a.budget.as_mut().unwrap().tree_windows += 1;
+            }
             a.draft_offered += DFLASH_BLOCK - 1;
             a.draft_accepted += n_commit.saturating_sub(1);
             a.cur_pos += n_commit;
@@ -611,6 +646,7 @@ fn engine_worker_loop(
             {
                 // The last sampled token is still the unprocessed anchor. Commit it
                 // and the recipient transition to both KV and the DFlash tap ring.
+                let start = Instant::now();
                 let mut delta = vec![a.anchor];
                 delta.extend_from_slice(&answer_header);
                 a.anchor = df.prefill_delta_with_taps(
@@ -620,6 +656,14 @@ fn engine_worker_loop(
                     a.cur_pos,
                     PrecisionMode::FullW4A4,
                 );
+                a.budget = Some(BudgetTiming {
+                    windows_before: a.windows,
+                    tokens_before: a.generated_count,
+                    elapsed_ms: start.duration_since(a.t_decode_start).as_secs_f64() * 1000.0,
+                    transition_ms: start.elapsed().as_secs_f64() * 1000.0,
+                    header_tokens: answer_header.len(),
+                    tree_windows: 0,
+                });
                 a.cur_pos += delta.len();
                 for &id in &answer_header {
                     a.push_token(&tok, id, &mut slots[a.base_slot].tokens);
@@ -650,6 +694,7 @@ fn engine_worker_loop(
                         predicted_n: done.generated_count,
                         predicted_ms: done.t_decode_start.elapsed().as_secs_f64() * 1000.0,
                         decode_windows: done.windows,
+                        budget: done.budget,
                         draft_n: done.draft_offered,
                         draft_n_accepted: done.draft_accepted,
                     };
@@ -1190,6 +1235,10 @@ async fn handle_chat_completions(
         stop_strings,
         tools,
         parse_chat: true,
+        answer_tree: req
+            .get("answer_tree")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(true),
         tx,
     };
     if st.cmd_tx.send(EngineCmd::Generate(gen_req)).is_err() {
@@ -1464,6 +1513,7 @@ async fn handle_completions(
             stop_strings,
             tools: Vec::new(),
             parse_chat: false,
+            answer_tree: false,
             tx,
         }))
         .is_err()
@@ -1724,6 +1774,10 @@ async fn handle_anthropic_messages(
             stop_strings,
             tools,
             parse_chat: true,
+            answer_tree: req
+                .get("answer_tree")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(true),
             tx,
         }))
         .is_err()

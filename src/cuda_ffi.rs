@@ -466,6 +466,7 @@ unsafe extern "C" {
         eng_batch_q_lens: *mut i32,
         eng_batch_q_pos0: *mut i32,
         b: i32,
+        tree: i32,
         stream: CudaStream,
     ) -> i32;
 
@@ -478,6 +479,9 @@ unsafe extern "C" {
         commit_counts: *mut i32,
         commit_tokens: *mut i32,
         b: i32,
+        layers: *const c_void,
+        n_layers: i32,
+        seq: *const i32,
         stream: CudaStream,
     ) -> i32;
 
@@ -490,6 +494,7 @@ unsafe extern "C" {
         succ_cb: *const c_void,
         out_draft: *mut i32,
         b: i32,
+        tree: i32,
         stream: CudaStream,
     ) -> i32;
 }

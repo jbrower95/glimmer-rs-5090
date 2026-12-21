@@ -1,3 +1,4 @@
+#include "answer_tree.cuh"
 #include "common.cuh"
 #include <mma.h>
 using namespace nvcuda;
@@ -681,6 +682,7 @@ __global__ void dflash_topk16_kernel(
 // 6. 16-Warp Parallel DFlash2 Low-Rank Predecessor-Conditioned Candidate Selector!
 //    Grid: (B), Threads: 512 (16 warps = ALL 16 candidates evaluated simultaneously! 32 lanes * 8 dims = 256!)
 //    Slashes __syncthreads() from 240 -> 30 and vectorizes pred/succ/h_proj loads with uint4!
+template<bool Tree>
 __global__ void dflash_candidate_select_kernel(
     const int32_t* __restrict__ anchor_tokens,
     const int32_t* __restrict__ cand_ids,
@@ -701,10 +703,14 @@ __global__ void dflash_candidate_select_kernel(
 
     __shared__ float s_scores[16];
     __shared__ int s_cids[16];
-    __shared__ int s_best_tok;
+    __shared__ int selected[16];
+    if (threadIdx.x == 0) selected[0] = prev_tok;
+    __syncthreads();
 
     for (int pos = 1; pos < 16; ++pos) {
-        const size_t row = (size_t)b * 16 + pos;
+        const int depth = Tree ? answer_tree::depth(pos) : pos;
+        const size_t row = (size_t)b * 16 + depth;
+        if (Tree) prev_tok = selected[answer_tree::parent(pos)];
         const int cid = cand_ids[row * 16 + k];
 
         const uint4 hp4 = __ldg(&reinterpret_cast<const uint4*>(h_proj + row * 256)[lane]);
@@ -733,21 +739,34 @@ __global__ void dflash_candidate_select_kernel(
         if (k == 0 && lane < 16) {
             float bv = s_scores[lane];
             int bi = s_cids[lane];
-            int bk = lane;
+            // Alternative children use the same conditioned scores, ordered
+            // by decreasing score then shortlist index, just like the spine.
+            if (Tree && answer_tree::rank(pos) != 0) {
+                int rank = 0;
 #pragma unroll
-            for (int off = 8; off > 0; off >>= 1) {
-                float ov = __shfl_down_sync(0x0000FFFFu, bv, off);
-                int oi = __shfl_down_sync(0x0000FFFFu, bi, off);
-                int ok = __shfl_down_sync(0x0000FFFFu, bk, off);
-                if (ov > bv || (ov == bv && ok < bk)) { bv = ov; bi = oi; bk = ok; }
-            }
-            if (lane == 0) {
-                s_best_tok = bi;
-                out_draft[row] = bi;
+                for (int j = 0; j < 16; ++j)
+                    rank += s_scores[j] > bv || (s_scores[j] == bv && j < lane);
+                if (rank == answer_tree::rank(pos)) {
+                    selected[pos] = bi;
+                    out_draft[b * 16 + pos] = bi;
+                }
+            } else {
+                int bk = lane;
+#pragma unroll
+                for (int off = 8; off > 0; off >>= 1) {
+                    float ov = __shfl_down_sync(0x0000FFFFu, bv, off);
+                    int oi = __shfl_down_sync(0x0000FFFFu, bi, off);
+                    int ok = __shfl_down_sync(0x0000FFFFu, bk, off);
+                    if (ov > bv || (ov == bv && ok < bk)) { bv = ov; bi = oi; bk = ok; }
+                }
+                if (lane == 0) {
+                    selected[pos] = bi;
+                    out_draft[b * 16 + pos] = bi;
+                }
             }
         }
         __syncthreads();
-        prev_tok = s_best_tok;
+        if (!Tree) prev_tok = selected[pos];
     }
 }
 
@@ -764,7 +783,8 @@ __global__ void dflash_mega_prep_kernel(
     int32_t* __restrict__ eng_batch_seq_ids,   // [B]
     int32_t* __restrict__ eng_batch_q_offs,    // [B]
     int32_t* __restrict__ eng_batch_q_lens,    // [B]
-    int32_t* __restrict__ eng_batch_q_pos0     // [B]
+    int32_t* __restrict__ eng_batch_q_pos0,    // [B]
+    bool tree
 ) {
     const int b = blockIdx.x;
     const int t = threadIdx.x; // 0..15
@@ -774,11 +794,11 @@ __global__ void dflash_mega_prep_kernel(
     block_tokens[row] = (t == 0) ? anchors_b[b] : DFLASH_MASK_TOKEN;
     block_pos[row] = ctx_len + t;
     eng_seq_ids[row] = seq;
-    eng_positions[row] = ctx_len + t;
+    eng_positions[row] = tree ? ~(ctx_len + t) : ctx_len + t;
     if (t == 0) {
         eng_batch_seq_ids[b] = seq;
         eng_batch_q_offs[b] = b * 16;
-        eng_batch_q_lens[b] = 16;
+        eng_batch_q_lens[b] = tree ? answer_tree::tagged_length : 16;
         eng_batch_q_pos0[b] = ctx_len;
     }
 }
@@ -818,6 +838,58 @@ __global__ void dflash_mega_accept_kernel(
     }
     anchors_b[b] = bonus;
     ctx_lens_b[b] = ctx_len + n_commit;
+}
+
+// One sequence, short context. Walk only edges confirmed by the target.
+// The final prediction is the next anchor, as in linear speculation.
+__global__ void answer_tree_accept(
+    const int32_t* draft, const int32_t* preds, int32_t* anchor,
+    int32_t* context, int32_t* positions, int32_t* count, int32_t* tokens
+) {
+    const int start = *context;
+    int node = 0, n = 0;
+    for (int r = 0; r < 16; ++r) positions[r] = -1;
+    while (true) {
+        positions[node] = start + n;
+        const int next = preds[node];
+        tokens[n++] = next;
+        int child = -1;
+#pragma unroll
+        for (int r = 1; r < 16; ++r) {
+            if (answer_tree::parent(r) == node && draft[r] == next) child = r;
+        }
+        if (child < 0) break;
+        node = child;
+    }
+    *anchor = tokens[n - 1];
+    *context = start + n;
+    *count = n;
+}
+
+// Promote verified side branches into contiguous INT8 KV cells. Source
+// rows are beyond the spine, so reads and writes never overlap. The tap
+// ingest kernel consumes the same logical positions and skips other rows.
+struct KvPlanes {
+    uint4 *k, *v;
+    uint64_t *ks, *vs;
+    size_t cap;
+};
+static_assert(sizeof(KvPlanes) == 5 * sizeof(size_t));
+__global__ void answer_tree_promote(
+    const KvPlanes* layers, const int32_t* seq, const int32_t* positions
+) {
+    const int row = blockIdx.y + answer_tree::spine + 1;
+    if (positions[row] < 0) return;
+    const KvPlanes kv = layers[blockIdx.x];
+    const size_t dst = size_t(*seq) * kv.cap + positions[row];
+    const size_t src = dst + row - answer_tree::depth(row);
+    const int lane = threadIdx.x;
+    uint4* plane = lane < 16 ? kv.k : kv.v;
+    plane[dst * 16 + lane % 16] = plane[src * 16 + lane % 16];
+    if (lane == 0) {
+        kv.ks[dst] = kv.ks[src];
+        kv.vs[dst] = kv.vs[src];
+    }
 }
 
 extern "C" {
@@ -955,9 +1027,10 @@ int glimmer_dflash_topk16(
 int glimmer_dflash_candidate_select(
     const int32_t* anchor_tokens, const int32_t* cand_ids, const float* cand_scores,
     const void* h_proj, const void* pred_cb, const void* succ_cb,
-    int32_t* out_draft, int B, cudaStream_t stream
+    int32_t* out_draft, int B, int tree, cudaStream_t stream
 ) {
-    dflash_candidate_select_kernel<<<B, 512, 0, stream>>>(
+    auto select = tree ? dflash_candidate_select_kernel<true> : dflash_candidate_select_kernel<false>;
+    select<<<B, 512, 0, stream>>>(
         anchor_tokens, cand_ids, cand_scores,
         reinterpret_cast<const __nv_bfloat16*>(h_proj),
         reinterpret_cast<const __nv_bfloat16*>(pred_cb),
@@ -972,12 +1045,12 @@ int glimmer_dflash_mega_prep(
     int32_t* block_tokens, int32_t* block_pos,
     int32_t* eng_seq_ids, int32_t* eng_positions,
     int32_t* eng_batch_seq_ids, int32_t* eng_batch_q_offs, int32_t* eng_batch_q_lens, int32_t* eng_batch_q_pos0,
-    int B, cudaStream_t stream
+    int B, int tree, cudaStream_t stream
 ) {
     dflash_mega_prep_kernel<<<B, 16, 0, stream>>>(
         seq_ids_b, anchors_b, ctx_lens_b,
         block_tokens, block_pos, eng_seq_ids, eng_positions,
-        eng_batch_seq_ids, eng_batch_q_offs, eng_batch_q_lens, eng_batch_q_pos0
+        eng_batch_seq_ids, eng_batch_q_offs, eng_batch_q_lens, eng_batch_q_pos0, tree
     );
     return 0;
 }
@@ -986,8 +1059,15 @@ int glimmer_dflash_mega_accept(
     const int32_t* draft_tokens, const int32_t* target_preds,
     int32_t* anchors_b, int32_t* ctx_lens_b, int32_t* eng_positions,
     int32_t* commit_counts, int32_t* commit_tokens,
-    int B, cudaStream_t stream
+    int B, const KvPlanes* layers, int n_layers, const int32_t* seq, cudaStream_t stream
 ) {
+    if (layers) {
+        answer_tree_accept<<<1, 1, 0, stream>>>(draft_tokens, target_preds, anchors_b,
+            ctx_lens_b, eng_positions, commit_counts, commit_tokens);
+        answer_tree_promote<<<dim3(n_layers, 15 - answer_tree::spine), 32, 0, stream>>>(
+            layers, seq, eng_positions);
+        return 0;
+    }
     dflash_mega_accept_kernel<<<B, 32, 0, stream>>>(
         draft_tokens, target_preds, anchors_b, ctx_lens_b, eng_positions,
         commit_counts, commit_tokens

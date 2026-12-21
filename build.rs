@@ -57,6 +57,7 @@ fn main() {
     ];
 
     println!("cargo:rerun-if-changed=cuda/common.cuh");
+    println!("cargo:rerun-if-changed=cuda/answer_tree.cuh");
     let mut objs = Vec::new();
 
     for src in &cuda_sources {

@@ -1,3 +1,4 @@
+#include "answer_tree.cuh"
 #include "common.cuh"
 #include <mma.h>
 using namespace nvcuda;
@@ -68,7 +69,9 @@ __global__ void qgkv_prep_and_kv_write_kernel(
     if (m >= M) return;
 
     const __nv_bfloat16* row = qgkv + (size_t)m * GLIMMER_QGKV_DIM;
-    const int pos = positions[m];
+    // Tree rows write to separate physical cells while sharing RoPE depths.
+    const int cell = positions[m] < 0 ? ~positions[m] : positions[m];
+    const int pos = positions[m] < 0 ? cell - (m & 15) + answer_tree::depth(m & 15) : cell;
 
     __shared__ float s_vec[128];
     __shared__ float red[4];
@@ -108,7 +111,7 @@ __global__ void qgkv_prep_and_kv_write_kernel(
         // K and V for kv_h = h_block - 32 (0 or 1)
         const int kv_h = h_block - 32;
         const int seq = seq_ids[m];
-        const int slot_pos = is_ring ? (pos % kv_cap) : pos;
+        const int slot_pos = is_ring ? (cell % kv_cap) : cell;
         const size_t kv_base = (((size_t)seq * (size_t)kv_cap + (size_t)slot_pos) * 2 + (size_t)kv_h) * 128;
 
         // K: weightless RMSNorm + optional NeoX RoPE
@@ -599,7 +602,10 @@ __global__ void __launch_bounds__(256, 2) gqa_flash_decode_q16_wmma_kernel(
 
     const int seq = seq_ids[b];
     const int q_off = q_offsets[b];
-    const int n_r = q_lens[b]; // <= 16
+    const bool tree = q_lens[b] == answer_tree::tagged_length;
+    const int n_r = tree ? answer_tree::rows : q_lens[b];
+    const unsigned path1 = tree ? answer_tree::path(r1) : 0xffffu;
+    const unsigned path0 = tree ? answer_tree::path(r0) : 0xffffu;
     const int pos0 = q_pos0[b];
 
     const int max_k = pos0 + n_r;
@@ -686,10 +692,10 @@ __global__ void __launch_bounds__(256, 2) gqa_flash_decode_q16_wmma_kernel(
                 int c0 = j * 8 + t_lane * 2;
                 int kp0 = kt + c0;
                 int kp1 = kp0 + 1;
-                S0[2 * j]     = (r0 < n_r && c0 < tlen && kp0 <= qp0 && (window_size == 0 || qp0 - kp0 < window_size)) ? f0.x : -1e30f;
-                S0[2 * j + 1] = (r0 < n_r && (c0 + 1) < tlen && kp1 <= qp0 && (window_size == 0 || qp0 - kp1 < window_size)) ? f0.y : -1e30f;
-                S1[2 * j]     = (r1 < n_r && c0 < tlen && kp0 <= qp1 && (window_size == 0 || qp1 - kp0 < window_size)) ? f1.x : -1e30f;
-                S1[2 * j + 1] = (r1 < n_r && (c0 + 1) < tlen && kp1 <= qp1 && (window_size == 0 || qp1 - kp1 < window_size)) ? f1.y : -1e30f;
+                S0[2 * j]     = (r0 < n_r && c0 < tlen && kp0 <= qp0 && answer_tree::visible(path0, kp0 - pos0) && (window_size == 0 || qp0 - kp0 < window_size)) ? f0.x : -1e30f;
+                S0[2 * j + 1] = (r0 < n_r && (c0 + 1) < tlen && kp1 <= qp0 && answer_tree::visible(path0, kp1 - pos0) && (window_size == 0 || qp0 - kp1 < window_size)) ? f0.y : -1e30f;
+                S1[2 * j]     = (r1 < n_r && c0 < tlen && kp0 <= qp1 && answer_tree::visible(path1, kp0 - pos0) && (window_size == 0 || qp1 - kp0 < window_size)) ? f1.x : -1e30f;
+                S1[2 * j + 1] = (r1 < n_r && (c0 + 1) < tlen && kp1 <= qp1 && answer_tree::visible(path1, kp1 - pos0) && (window_size == 0 || qp1 - kp1 < window_size)) ? f1.y : -1e30f;
                 row_max0 = fmaxf(row_max0, fmaxf(S0[2 * j], S0[2 * j + 1]));
                 row_max1 = fmaxf(row_max1, fmaxf(S1[2 * j], S1[2 * j + 1]));
             }
