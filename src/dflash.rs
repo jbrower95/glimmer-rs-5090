@@ -1152,6 +1152,146 @@ impl DFlashDrafter {
         unsafe { cudaEventDestroy(e0); cudaEventDestroy(e1); }
     }
 
+    /// Prefill a (delta) slice of prompt tokens starting at `start_pos`, capturing DFlash2 taps
+    /// on the tail <= DFLASH_WINDOW tokens, and returning the first sampled next token.
+    pub fn prefill_delta_with_taps(
+        &mut self,
+        eng: &mut GlimmerEngine,
+        seq: usize,
+        delta_tokens: &[i32],
+        start_pos: usize,
+        prefill_prec: PrecisionMode,
+    ) -> i32 {
+        assert!(!delta_tokens.is_empty());
+        let total_len = start_pos + delta_tokens.len();
+        let mut off = 0usize;
+        let mut first_tok = 0i32;
+        while off < delta_tokens.len() {
+            let pos0 = start_pos + off;
+            let rem = delta_tokens.len() - off;
+            // Use 4096-token chunks while strictly before the DFlash tap tail, and <= 2048 when capturing taps!
+            let tap_start = total_len.saturating_sub(DFLASH_WINDOW);
+            let (chunk, need_taps) = if pos0 < tap_start {
+                let to_tap = tap_start - pos0;
+                (rem.min(eng.max_m).min(to_tap), false)
+            } else {
+                (rem.min(eng.max_m.min(2048)), true)
+            };
+            let seq_ids = vec![seq as i32; chunk];
+            let positions: Vec<i32> = (0..chunk).map(|i| (pos0 + i) as i32).collect();
+            eng.d_token_ids
+                .copy_from_slice_async(&delta_tokens[off..off + chunk], eng.stream);
+            eng.d_seq_ids.copy_from_slice_async(&seq_ids, eng.stream);
+            eng.d_positions.copy_from_slice_async(&positions, eng.stream);
+            unsafe {
+                glimmer_embed_lookup_rmsnorm(
+                    eng.d_token_ids.ptr as *const i32,
+                    eng.token_embd.codes_ptr(),
+                    eng.token_embd.scales_ptr(),
+                    eng.d_h.ptr,
+                    chunk as i32,
+                    HIDDEN as i32,
+                    eng.token_embd.scale,
+                    RMS_EPS,
+                    eng.stream,
+                );
+            }
+            eng.forward_layers_ex(chunk, true, seq, pos0, 1, 1, 1, prefill_prec, need_taps);
+            if need_taps {
+                self.ingest_taps(eng, 0, &seq_ids, &positions, true);
+            }
+            if off + chunk == delta_tokens.len() {
+                let last_norm = eng.d_normed.ptr_at((chunk - 1) * HIDDEN * 2);
+                unsafe {
+                    glimmer_nvfp4_w4a16_matmul(
+                        1,
+                        VOCAB_PAD as i32,
+                        HIDDEN as i32,
+                        eng.output_head.codes_ptr(),
+                        eng.output_head.scales_ptr(),
+                        last_norm,
+                        eng.d_logits.ptr,
+                        eng.output_head.scale,
+                        eng.stream,
+                    );
+                    glimmer_logits_softcap_argmax(
+                        eng.d_logits.ptr,
+                        eng.d_out_tokens.ptr as *mut i32,
+                        eng.d_out_max_logits.ptr as *mut f32,
+                        1,
+                        VOCAB as i32,
+                        VOCAB_PAD as i32,
+                        crate::engine::OUTPUT_MULT,
+                        crate::engine::SOFTCAP,
+                        eng.stream,
+                    );
+                    cuda_check(cudaStreamSynchronize(eng.stream), "delta prefill sync");
+                }
+                let mut t = [0i32; 1];
+                eng.d_out_tokens.copy_to_slice(&mut t);
+                first_tok = t[0];
+            }
+            off += chunk;
+        }
+        first_tok
+    }
+
+    /// Execute one lockstep Zero-Sync Mega-Graph speculative decode window across `b` active slots.
+    /// When `seed_state == false`, zero H2D copies occur (GPU-resident anchors & ctx_lens advance in place!).
+    pub fn step_mega_batch(
+        &mut self,
+        eng: &GlimmerEngine,
+        seq_ids: &[i32],
+        anchors: &[i32],
+        ctx_lens: &[i32],
+        seed_state: bool,
+        max_kv_len: usize,
+        verify_prec: PrecisionMode,
+        draft_w4a4: bool,
+    ) -> Vec<Vec<i32>> {
+        let b = seq_ids.len();
+        assert!(b >= 1 && b <= self.max_batch);
+        if seed_state {
+            self.d_block_seq_ids.copy_from_slice_async(seq_ids, eng.stream);
+            self.d_anchors.copy_from_slice_async(anchors, eng.stream);
+            self.d_block_ctx_lens.copy_from_slice_async(ctx_lens, eng.stream);
+        }
+        self.run_mega_window(eng, b, max_kv_len, verify_prec, draft_w4a4);
+        unsafe {
+            cuda_check(
+                cudaMemcpyAsync(
+                    self.h_commit_counts as *mut c_void,
+                    self.d_commit_counts.ptr,
+                    b * 4,
+                    CUDA_MEMCPY_DEVICE_TO_HOST,
+                    eng.stream,
+                ),
+                "step_mega d2h counts",
+            );
+            cuda_check(
+                cudaMemcpyAsync(
+                    self.h_commit_tokens as *mut c_void,
+                    self.d_commit_tokens.ptr,
+                    b * DFLASH_BLOCK * 4,
+                    CUDA_MEMCPY_DEVICE_TO_HOST,
+                    eng.stream,
+                ),
+                "step_mega d2h toks",
+            );
+            cuda_check(cudaStreamSynchronize(eng.stream), "step_mega sync");
+        }
+        let mut out = Vec::with_capacity(b);
+        for bi in 0..b {
+            let nc = (unsafe { *self.h_commit_counts.add(bi) } as usize).clamp(1, DFLASH_BLOCK);
+            let mut toks = Vec::with_capacity(nc);
+            for j in 0..nc {
+                toks.push(unsafe { *self.h_commit_tokens.add(bi * DFLASH_BLOCK + j) });
+            }
+            out.push(toks);
+        }
+        out
+    }
+
     /// Run a full single-sequence speculative generation with DFlash2 (fully CUDA-Graphed!).
     /// Returns (generated_tokens, num_windows, total_drafts_offered, total_drafts_accepted, prefill_secs, decode_secs)
     pub fn generate_single_spec(

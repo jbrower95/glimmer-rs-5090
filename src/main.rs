@@ -1,8 +1,10 @@
 mod basalt_loader;
+mod chat;
 mod cuda_ffi;
 mod dflash;
 mod engine;
 mod ram_cache;
+mod server;
 mod tokenizer;
 
 use crate::basalt_loader::BasaltMmap;
@@ -409,8 +411,67 @@ fn main() {
                 }
             }
         }
+        "serve" => {
+            let mut host = "127.0.0.1".to_string();
+            let mut port = 8090u16;
+            let mut model = model_path();
+            let mut slots = server::DEFAULT_SLOTS;
+            let mut slot_ctx = server::SLOT_GLOBAL_CTX;
+            let mut reserve_answer = false;
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--host" if i + 1 < args.len() => {
+                        host = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--port" if i + 1 < args.len() => {
+                        port = args[i + 1].parse().expect("valid port");
+                        i += 2;
+                    }
+                    "--model" if i + 1 < args.len() => {
+                        model = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--slots" if i + 1 < args.len() => {
+                        slots = args[i + 1].parse().expect("valid slots");
+                        i += 2;
+                    }
+                    "--reserve-answer" => {
+                        reserve_answer = true;
+                        i += 1;
+                    }
+                    "--slot-ctx" if i + 1 < args.len() => {
+                        slot_ctx = args[i + 1].parse().expect("valid slot-ctx");
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            server::run_server(server::ServerConfig {
+                host,
+                port,
+                model_path: model,
+                slots,
+                slot_global_ctx: slot_ctx,
+                reserve_answer,
+            });
+        }
+        "test-tok" => {
+            let mf = BasaltMmap::open(&model_path()).expect("open basalt (set GLIMMER_MODEL_PATH)");
+            let tok = BpeTokenizer::from_basalt(&mf).expect("tokenizer");
+            let chat = chat::ChatRenderer::from_basalt(&mf).expect("chat template");
+            let msgs = vec![
+                serde_json::json!({"role": "system", "content": "You are helpful."}),
+                serde_json::json!({"role": "user", "content": "Hello world! 12345 🚀"}),
+            ];
+            let rendered = chat.render(&msgs, None, Some("low"), None, true, None).expect("render");
+            println!("RENDERED: {rendered}");
+            let ids = tok.encode("<|begin_of_text|><|start|>user<|message|>Hello world! 12345 🚀<|eot|><|start|>assistant");
+            println!("TOKENS: {:?}", ids);
+        }
         _ => {
-            eprintln!("Usage: glimmer-rs <hw-bench|verify|bench-all>");
+            eprintln!("Usage: glimmer-rs <serve|hw-bench|verify|bench-exp|bench-all|test-tok>");
         }
     }
 }

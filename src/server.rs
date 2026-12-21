@@ -1,0 +1,1897 @@
+#![allow(dead_code)]
+
+use crate::basalt_loader::BasaltMmap;
+use crate::chat::{
+    ChatRenderer, GlimmerParser, ParseEvent, ParsedToolCall, forced_tool_opening, normalize_tools,
+};
+use crate::dflash::{DFLASH_BLOCK, DFlashDrafter};
+use crate::engine::{GlimmerEngine, PrecisionMode};
+use crate::tokenizer::{BpeTokenizer, StreamDetokenizer};
+use axum::Router;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::response::{IntoResponse, Json, Response};
+use axum::routing::{get, post};
+use futures_util::stream::Stream;
+use serde_json::{Map, Value as JsonValue, json};
+use std::collections::VecDeque;
+use std::convert::Infallible;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{mpsc, oneshot};
+
+pub const MODEL_ID: &str = "glimmer-15-30b";
+pub const MAX_CONTEXT: usize = 1_048_576;
+pub const DEFAULT_SLOTS: usize = 16;
+pub const SLOT_GLOBAL_CTX: usize = 65_536; // 16 * 65536 = 1,048,576 contiguous global KV tokens!
+
+#[derive(Clone, Debug)]
+pub struct ServerConfig {
+    pub host: String,
+    pub port: u16,
+    pub model_path: String,
+    pub slots: usize,
+    pub slot_global_ctx: usize,
+    pub reserve_answer: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct GenTimings {
+    pub prompt_n: usize,
+    pub cache_n: usize,
+    pub prompt_ms: f64,
+    pub predicted_n: usize,
+    pub predicted_ms: f64,
+    pub decode_windows: usize,
+    pub draft_n: usize,
+    pub draft_n_accepted: usize,
+}
+
+impl GenTimings {
+    pub fn to_json(&self) -> JsonValue {
+        let pps = if self.prompt_ms > 0.0 {
+            self.prompt_n as f64 * 1000.0 / self.prompt_ms
+        } else {
+            0.0
+        };
+        let tps = if self.predicted_ms > 0.0 {
+            self.predicted_n as f64 * 1000.0 / self.predicted_ms
+        } else {
+            0.0
+        };
+        json!({
+            "cache_n": self.cache_n,
+            "prompt_n": self.prompt_n,
+            "prompt_ms": (self.prompt_ms * 10.0).round() / 10.0,
+            "prompt_per_token_ms": if self.prompt_n > 0 { (self.prompt_ms / self.prompt_n as f64 * 1000.0).round() / 1000.0 } else { 0.0 },
+            "prompt_per_second": (pps * 10.0).round() / 10.0,
+            "predicted_n": self.predicted_n,
+            "predicted_ms": (self.predicted_ms * 10.0).round() / 10.0,
+            "predicted_per_token_ms": if self.predicted_n > 0 { (self.predicted_ms / self.predicted_n as f64 * 1000.0).round() / 1000.0 } else { 0.0 },
+            "predicted_per_second": (tps * 10.0).round() / 10.0,
+            "read_ms": (self.prompt_ms * 10.0).round() / 10.0,
+            "read_per_second": (pps * 10.0).round() / 10.0,
+            "decode_windows": self.decode_windows,
+            "decode_window_tokens": self.predicted_n,
+            "draft_n": self.draft_n,
+            "draft_n_accepted": self.draft_n_accepted,
+        })
+    }
+}
+
+#[derive(Debug)]
+enum StreamMsg {
+    Event(ParseEvent),
+    RawText(String),
+    Done {
+        finish_reason: String,
+        timings: GenTimings,
+    },
+    Error(String),
+}
+
+struct GenRequest {
+    prompt_ids: Vec<i32>,
+    max_tokens: usize,
+    stop_strings: Vec<String>,
+    tools: Vec<JsonValue>,
+    parse_chat: bool,
+    tx: mpsc::UnboundedSender<StreamMsg>,
+}
+
+enum EngineCmd {
+    Generate(GenRequest),
+    Unload {
+        is_sleep: bool,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    Load {
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+}
+
+struct SharedMetrics {
+    started_unix: u64,
+    loaded: AtomicBool,
+    loading: AtomicBool,
+    asleep: AtomicBool,
+    auto_load: AtomicBool,
+    external_sleep: AtomicBool,
+    in_flight: AtomicUsize,
+    running: AtomicUsize,
+    queued: AtomicUsize,
+    total_requests: AtomicU64,
+    total_output_tokens: AtomicU64,
+    last_request_at: AtomicU64,
+    last_timings: Mutex<Option<JsonValue>>,
+}
+
+struct AppState {
+    cfg: ServerConfig,
+    tok: Arc<BpeTokenizer>,
+    chat: Arc<ChatRenderer>,
+    cmd_tx: mpsc::UnboundedSender<EngineCmd>,
+    metrics: Arc<SharedMetrics>,
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+struct SlotCache {
+    tokens: Vec<i32>,
+    in_use: bool,
+}
+
+struct ActiveReq {
+    req: GenRequest,
+    base_slot: usize,
+    span_slots: usize,
+    cur_pos: usize,
+    anchor: i32,
+    prompt_n: usize,
+    cache_n: usize,
+    prompt_ms: f64,
+    t_decode_start: Instant,
+    generated_count: usize,
+    windows: usize,
+    draft_offered: usize,
+    draft_accepted: usize,
+    detok: StreamDetokenizer,
+    parser: GlimmerParser,
+    raw_accum: String,
+    has_tool_calls: bool,
+    finished: Option<String>,
+}
+
+impl ActiveReq {
+    fn push_token(&mut self, tok: &BpeTokenizer, id: i32, slot_tokens: &mut Vec<i32>) {
+        if self.finished.is_some() {
+            return;
+        }
+        if self.req.tx.is_closed() {
+            self.finished = Some("cancelled".into());
+            return;
+        }
+        slot_tokens.push(id);
+        self.generated_count += 1;
+
+        if tok.is_stop_id(id) {
+            self.finish_stream(tok, "stop");
+            return;
+        }
+
+        let piece = self.detok.push(tok, id);
+        if !piece.is_empty() {
+            if self.req.parse_chat {
+                let events = self.parser.feed(&piece);
+                for ev in events {
+                    if let ParseEvent::ToolCall(_) = &ev {
+                        self.has_tool_calls = true;
+                    }
+                    let check_text = match &ev {
+                        ParseEvent::Content(s) => Some(s.as_str()),
+                        _ => None,
+                    };
+                    if let Some(s) = check_text {
+                        self.raw_accum.push_str(s);
+                        if self.hit_stop_string() {
+                            self.finish_stream(tok, "stop");
+                            return;
+                        }
+                    }
+                    let _ = self.req.tx.send(StreamMsg::Event(ev));
+                }
+            } else {
+                self.raw_accum.push_str(&piece);
+                if self.hit_stop_string() {
+                    self.finish_stream(tok, "stop");
+                    return;
+                }
+                let _ = self.req.tx.send(StreamMsg::RawText(piece));
+            }
+        }
+
+        if self.generated_count >= self.req.max_tokens {
+            self.finish_stream(tok, "length");
+        }
+    }
+
+    fn hit_stop_string(&self) -> bool {
+        if self.req.stop_strings.is_empty() {
+            return false;
+        }
+        for s in &self.req.stop_strings {
+            if !s.is_empty() && self.raw_accum.ends_with(s.as_str()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn finish_stream(&mut self, _tok: &BpeTokenizer, reason: &str) {
+        if self.finished.is_some() {
+            return;
+        }
+        let tail = self.detok.flush_lossy();
+        if self.req.parse_chat {
+            if !tail.is_empty() {
+                for ev in self.parser.feed(&tail) {
+                    if let ParseEvent::ToolCall(_) = &ev {
+                        self.has_tool_calls = true;
+                    }
+                    let _ = self.req.tx.send(StreamMsg::Event(ev));
+                }
+            }
+            for ev in self.parser.finish() {
+                if let ParseEvent::ToolCall(_) = &ev {
+                    self.has_tool_calls = true;
+                }
+                let _ = self.req.tx.send(StreamMsg::Event(ev));
+            }
+        } else if !tail.is_empty() {
+            let _ = self.req.tx.send(StreamMsg::RawText(tail));
+        }
+
+        let final_reason = if reason == "stop" && self.has_tool_calls {
+            "tool_calls".to_string()
+        } else {
+            reason.to_string()
+        };
+        let timings = GenTimings {
+            prompt_n: self.prompt_n,
+            cache_n: self.cache_n,
+            prompt_ms: self.prompt_ms,
+            predicted_n: self.generated_count,
+            predicted_ms: self.t_decode_start.elapsed().as_secs_f64() * 1000.0,
+            decode_windows: self.windows,
+            draft_n: self.draft_offered,
+            draft_n_accepted: self.draft_accepted,
+        };
+        let _ = self.req.tx.send(StreamMsg::Done {
+            finish_reason: final_reason.clone(),
+            timings,
+        });
+        self.finished = Some(final_reason);
+    }
+}
+
+fn common_prefix_len(a: &[i32], b: &[i32]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+fn allocate_slots(slots: &mut [SlotCache], prompt: &[i32], span: usize) -> Option<(usize, usize)> {
+    let n = slots.len();
+    if span == 1 {
+        // Pick free slot with longest valid prefix reuse!
+        // Sliding KV ring cap is 2048: reuse is 100% intact if prev_len <= 2048 OR lcp == prev_len (exact append).
+        let mut best_slot: Option<usize> = None;
+        let mut best_reuse: usize = 0;
+        let mut best_empty: Option<usize> = None;
+        for (i, s) in slots.iter().enumerate() {
+            if s.in_use {
+                continue;
+            }
+            if s.tokens.is_empty() && best_empty.is_none() {
+                best_empty = Some(i);
+            }
+            let max_lcp = prompt.len().saturating_sub(1);
+            let lcp = common_prefix_len(&s.tokens, prompt).min(max_lcp);
+            let prev_len = s.tokens.len();
+            let valid_reuse = if lcp > 0 && (prev_len <= 2048 || lcp == prev_len) {
+                lcp
+            } else {
+                0
+            };
+            if valid_reuse > best_reuse {
+                best_reuse = valid_reuse;
+                best_slot = Some(i);
+            }
+        }
+        let chosen = best_slot
+            .or(best_empty)
+            .or_else(|| slots.iter().position(|s| !s.in_use))?;
+        slots[chosen].in_use = true;
+        return Some((chosen, best_reuse));
+    }
+
+    // Contiguous multi-slot allocation for giant >65K contexts (up to 1,048,576 tokens!)
+    if span > n {
+        return None;
+    }
+    for base in 0..=(n - span) {
+        if (base..base + span).all(|i| !slots[i].in_use) {
+            for i in base..base + span {
+                slots[i].in_use = true;
+                if i != base {
+                    slots[i].tokens.clear();
+                }
+            }
+            let prev_len = slots[base].tokens.len();
+            let max_lcp = prompt.len().saturating_sub(1);
+            let lcp = common_prefix_len(&slots[base].tokens, prompt).min(max_lcp);
+            let valid_reuse = if lcp > 0 && (prev_len <= 2048 || lcp == prev_len) {
+                lcp
+            } else {
+                0
+            };
+            return Some((base, valid_reuse));
+        }
+    }
+    None
+}
+
+fn load_gpu_runtime(
+    mf: &BasaltMmap,
+    cfg: &ServerConfig,
+) -> Result<(GlimmerEngine, DFlashDrafter), String> {
+    let mut eng = GlimmerEngine::load(mf, cfg.slots, cfg.slot_global_ctx, true, 4096)?;
+    let mut df = DFlashDrafter::load(mf, cfg.slots, cfg.slots)?;
+    // Warm up B=1 Mega-Graph for both <256 and >=256 split buckets so first request has zero capture latency!
+    let warm_short = vec![
+        200000i32, 200022, 1556, 200023, 19873, 200008, 200022, 140680,
+    ];
+    let _ = df.generate_single_spec(
+        &mut eng,
+        0,
+        &warm_short,
+        16,
+        PrecisionMode::FullW4A4,
+        PrecisionMode::FullW4A4,
+        true,
+    );
+    let warm_med = vec![19873i32; 300];
+    let _ = df.generate_single_spec(
+        &mut eng,
+        0,
+        &warm_med,
+        16,
+        PrecisionMode::FullW4A4,
+        PrecisionMode::FullW4A4,
+        true,
+    );
+    Ok((eng, df))
+}
+
+fn engine_worker_loop(
+    mf: Arc<BasaltMmap>,
+    tok: Arc<BpeTokenizer>,
+    cfg: ServerConfig,
+    metrics: Arc<SharedMetrics>,
+    mut cmd_rx: mpsc::UnboundedReceiver<EngineCmd>,
+) {
+    let mut gpu: Option<(GlimmerEngine, DFlashDrafter)> = match load_gpu_runtime(&mf, &cfg) {
+        Ok(pair) => {
+            metrics.loaded.store(true, Ordering::SeqCst);
+            metrics.loading.store(false, Ordering::SeqCst);
+            metrics.asleep.store(false, Ordering::SeqCst);
+            metrics.auto_load.store(true, Ordering::SeqCst);
+            metrics.external_sleep.store(false, Ordering::SeqCst);
+            Some(pair)
+        }
+        Err(e) => {
+            eprintln!("[glimmer-rs serve] FATAL initial GPU load error: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let mut slots: Vec<SlotCache> = (0..cfg.slots)
+        .map(|_| SlotCache {
+            tokens: Vec::new(),
+            in_use: false,
+        })
+        .collect();
+    let mut pending: VecDeque<GenRequest> = VecDeque::new();
+    let mut active: Vec<ActiveReq> = Vec::new();
+    let mut active_set_dirty = true;
+    let answer_header = tok.encode("<|eom|><|start|>assistant to=user<|message|>");
+
+    loop {
+        // Block when idle to keep CPU at 0%
+        if active.is_empty() && pending.is_empty() {
+            match cmd_rx.blocking_recv() {
+                Some(cmd) => {
+                    if !handle_cmd(
+                        cmd,
+                        &mf,
+                        &cfg,
+                        &metrics,
+                        &mut gpu,
+                        &mut slots,
+                        &mut pending,
+                        &active,
+                    ) {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+
+        // Drain any newly queued commands without blocking
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if !handle_cmd(
+                cmd,
+                &mf,
+                &cfg,
+                &metrics,
+                &mut gpu,
+                &mut slots,
+                &mut pending,
+                &active,
+            ) {
+                return;
+            }
+        }
+
+        // Drop pending requests whose clients already disconnected
+        while let Some(front) = pending.front() {
+            if front.tx.is_closed() {
+                pending.pop_front();
+                metrics.queued.store(pending.len(), Ordering::SeqCst);
+                metrics.in_flight.fetch_sub(1, Ordering::SeqCst);
+            } else {
+                break;
+            }
+        }
+
+        // Admit pending requests into free slots (if GPU is loaded)
+        if gpu.is_some() {
+            while let Some(front) = pending.front() {
+                let total_ctx_cap = cfg.slots * cfg.slot_global_ctx;
+                if front.prompt_ids.is_empty() || front.prompt_ids.len() >= total_ctx_cap {
+                    let bad = pending.pop_front().unwrap();
+                    metrics.queued.store(pending.len(), Ordering::SeqCst);
+                    metrics.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    let _ = bad.tx.send(StreamMsg::Error(format!(
+                        "prompt length {} out of bounds (max {})",
+                        bad.prompt_ids.len(),
+                        total_ctx_cap
+                    )));
+                    continue;
+                }
+                let need =
+                    (front.prompt_ids.len() + front.max_tokens.min(65536) + 32).min(total_ctx_cap);
+                let span = ((need + cfg.slot_global_ctx - 1) / cfg.slot_global_ctx)
+                    .max(1)
+                    .min(cfg.slots);
+                let Some((base_slot, reuse_len)) =
+                    allocate_slots(&mut slots, &front.prompt_ids, span)
+                else {
+                    break; // No free slots yet — wait for active decode slots to finish
+                };
+                let req = pending.pop_front().unwrap();
+                metrics.queued.store(pending.len(), Ordering::SeqCst);
+
+                let (eng, df) = gpu.as_mut().unwrap();
+                let t0 = Instant::now();
+                let delta = &req.prompt_ids[reuse_len..];
+                let first_tok = df.prefill_delta_with_taps(
+                    eng,
+                    base_slot,
+                    delta,
+                    reuse_len,
+                    PrecisionMode::FullW4A4,
+                );
+                let prompt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+                slots[base_slot].tokens.clear();
+                slots[base_slot].tokens.extend_from_slice(&req.prompt_ids);
+
+                let cur_pos = req.prompt_ids.len();
+                let prompt_n = delta.len();
+                let parser = GlimmerParser::new(&req.tools);
+                let detok = StreamDetokenizer::new(&tok, req.parse_chat);
+                let mut act = ActiveReq {
+                    req,
+                    base_slot,
+                    span_slots: span,
+                    cur_pos,
+                    anchor: first_tok,
+                    prompt_n,
+                    cache_n: reuse_len,
+                    prompt_ms,
+                    t_decode_start: Instant::now(),
+                    generated_count: 0,
+                    windows: 0,
+                    draft_offered: 0,
+                    draft_accepted: 0,
+                    detok,
+                    parser,
+                    raw_accum: String::new(),
+                    has_tool_calls: false,
+                    finished: None,
+                };
+                act.push_token(&tok, first_tok, &mut slots[base_slot].tokens);
+                if act.finished.is_some() {
+                    for s in base_slot..base_slot + span {
+                        slots[s].in_use = false;
+                    }
+                    metrics.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    metrics
+                        .total_output_tokens
+                        .fetch_add(act.generated_count as u64, Ordering::Relaxed);
+                } else {
+                    active.push(act);
+                    active_set_dirty = true;
+                }
+                metrics.running.store(active.len(), Ordering::SeqCst);
+            }
+        } else if !pending.is_empty() {
+            // Unloaded / asleep: reject pending requests cleanly if auto_load is disabled
+            if !metrics.auto_load.load(Ordering::SeqCst) {
+                while let Some(req) = pending.pop_front() {
+                    metrics.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    let _ = req
+                        .tx
+                        .send(StreamMsg::Error("engine is unloaded/asleep".into()));
+                }
+                metrics.queued.store(0, Ordering::SeqCst);
+            }
+        }
+
+        if active.is_empty() {
+            continue;
+        }
+
+        // Run ONE lockstep Batched DFlash2 Zero-Sync Mega-Graph window across ALL active requests!
+        let (eng, df) = gpu.as_mut().unwrap();
+        let seq_ids: Vec<i32> = active.iter().map(|a| a.base_slot as i32).collect();
+        let anchors: Vec<i32> = active.iter().map(|a| a.anchor).collect();
+        let ctx_lens: Vec<i32> = active.iter().map(|a| a.cur_pos as i32).collect();
+        let max_kv_len = active.iter().map(|a| a.cur_pos).max().unwrap_or(0) + DFLASH_BLOCK;
+
+        let committed_batch = df.step_mega_batch(
+            eng,
+            &seq_ids,
+            &anchors,
+            &ctx_lens,
+            active_set_dirty,
+            max_kv_len,
+            PrecisionMode::FullW4A4,
+            true,
+        );
+        active_set_dirty = false;
+
+        let mut any_finished = false;
+        for (i, committed) in committed_batch.into_iter().enumerate() {
+            let a = &mut active[i];
+            let n_commit = committed.len();
+            a.windows += 1;
+            a.draft_offered += DFLASH_BLOCK - 1;
+            a.draft_accepted += n_commit.saturating_sub(1);
+            a.cur_pos += n_commit;
+            if let Some(&last) = committed.last() {
+                a.anchor = last;
+            }
+            for &tid in &committed {
+                if a.finished.is_some() {
+                    break;
+                }
+                a.push_token(&tok, tid, &mut slots[a.base_slot].tokens);
+            }
+            let max_pos = a.span_slots * cfg.slot_global_ctx - DFLASH_BLOCK;
+            // At the first complete decode window past half the budget, leave
+            // private reasoning if necessary. Never interrupt a tool or raw completion.
+            let budget = a.req.max_tokens.div_ceil(2);
+            if cfg.reserve_answer
+                && a.finished.is_none()
+                && a.req.parse_chat
+                && a.req.tools.is_empty()
+                && a.parser.is_reasoning()
+                && a.generated_count >= budget
+                && a.generated_count.saturating_sub(n_commit) < budget
+                && a.generated_count + answer_header.len() < a.req.max_tokens
+                && a.cur_pos + 1 + answer_header.len() < max_pos
+            {
+                // The last sampled token is still the unprocessed anchor. Commit it
+                // and the recipient transition to both KV and the DFlash tap ring.
+                let mut delta = vec![a.anchor];
+                delta.extend_from_slice(&answer_header);
+                a.anchor = df.prefill_delta_with_taps(
+                    eng,
+                    a.base_slot,
+                    &delta,
+                    a.cur_pos,
+                    PrecisionMode::FullW4A4,
+                );
+                a.cur_pos += delta.len();
+                for &id in &answer_header {
+                    a.push_token(&tok, id, &mut slots[a.base_slot].tokens);
+                }
+                a.push_token(&tok, a.anchor, &mut slots[a.base_slot].tokens);
+                active_set_dirty = true;
+            }
+            if a.finished.is_none() && a.cur_pos >= max_pos {
+                a.finish_stream(&tok, "length");
+            }
+            if a.finished.is_some() {
+                any_finished = true;
+            }
+        }
+
+        if any_finished {
+            let mut i = 0;
+            while i < active.len() {
+                if active[i].finished.is_some() {
+                    let done = active.remove(i);
+                    for s in done.base_slot..done.base_slot + done.span_slots {
+                        slots[s].in_use = false;
+                    }
+                    let t = GenTimings {
+                        prompt_n: done.prompt_n,
+                        cache_n: done.cache_n,
+                        prompt_ms: done.prompt_ms,
+                        predicted_n: done.generated_count,
+                        predicted_ms: done.t_decode_start.elapsed().as_secs_f64() * 1000.0,
+                        decode_windows: done.windows,
+                        draft_n: done.draft_offered,
+                        draft_n_accepted: done.draft_accepted,
+                    };
+                    let mut tj = t.to_json();
+                    if let Some(obj) = tj.as_object_mut() {
+                        obj.insert("at".into(), json!(unix_now()));
+                    }
+                    *metrics.last_timings.lock().unwrap() = Some(tj);
+                    metrics
+                        .total_output_tokens
+                        .fetch_add(done.generated_count as u64, Ordering::Relaxed);
+                    metrics.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    active_set_dirty = true;
+                } else {
+                    i += 1;
+                }
+            }
+            metrics.running.store(active.len(), Ordering::SeqCst);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_cmd(
+    cmd: EngineCmd,
+    mf: &BasaltMmap,
+    cfg: &ServerConfig,
+    metrics: &SharedMetrics,
+    gpu: &mut Option<(GlimmerEngine, DFlashDrafter)>,
+    slots: &mut [SlotCache],
+    pending: &mut VecDeque<GenRequest>,
+    active: &[ActiveReq],
+) -> bool {
+    match cmd {
+        EngineCmd::Generate(req) => {
+            metrics.total_requests.fetch_add(1, Ordering::Relaxed);
+            metrics.last_request_at.store(unix_now(), Ordering::Relaxed);
+            metrics.in_flight.fetch_add(1, Ordering::SeqCst);
+            pending.push_back(req);
+            metrics.queued.store(pending.len(), Ordering::SeqCst);
+            true
+        }
+        EngineCmd::Unload { is_sleep, reply } => {
+            if !active.is_empty() || !pending.is_empty() {
+                let _ = reply.send(Err("engine is busy".into()));
+                return true;
+            }
+            *gpu = None;
+            for s in slots.iter_mut() {
+                s.tokens.clear();
+                s.in_use = false;
+            }
+            metrics.loaded.store(false, Ordering::SeqCst);
+            metrics.asleep.store(is_sleep, Ordering::SeqCst);
+            metrics.auto_load.store(false, Ordering::SeqCst);
+            metrics.external_sleep.store(is_sleep, Ordering::SeqCst);
+            let _ = reply.send(Ok(()));
+            true
+        }
+        EngineCmd::Load { reply } => {
+            if gpu.is_some() {
+                metrics.loaded.store(true, Ordering::SeqCst);
+                metrics.asleep.store(false, Ordering::SeqCst);
+                metrics.auto_load.store(true, Ordering::SeqCst);
+                metrics.external_sleep.store(false, Ordering::SeqCst);
+                let _ = reply.send(Ok(()));
+                return true;
+            }
+            metrics.loading.store(true, Ordering::SeqCst);
+            match load_gpu_runtime(mf, cfg) {
+                Ok(pair) => {
+                    *gpu = Some(pair);
+                    metrics.loaded.store(true, Ordering::SeqCst);
+                    metrics.loading.store(false, Ordering::SeqCst);
+                    metrics.asleep.store(false, Ordering::SeqCst);
+                    metrics.auto_load.store(true, Ordering::SeqCst);
+                    metrics.external_sleep.store(false, Ordering::SeqCst);
+                    let _ = reply.send(Ok(()));
+                }
+                Err(e) => {
+                    metrics.loading.store(false, Ordering::SeqCst);
+                    let _ = reply.send(Err(e));
+                }
+            }
+            true
+        }
+    }
+}
+
+fn model_entry(state: &AppState) -> JsonValue {
+    let loaded = state.metrics.loaded.load(Ordering::SeqCst);
+    let asleep = state.metrics.asleep.load(Ordering::SeqCst);
+    let ctx_len = state.cfg.slots * state.cfg.slot_global_ctx;
+    json!({
+        "id": MODEL_ID,
+        "object": "model",
+        "created": state.metrics.started_unix,
+        "owned_by": "glimmer-rs",
+        "engine": "glimmer-rs",
+        "source": "preset",
+        "status": { "value": if loaded { "loaded" } else { "unloaded" } },
+        "asleep": asleep,
+        "meta": { "n_ctx": ctx_len },
+        "architecture": {
+            "input_modalities": ["text"],
+            "output_modalities": ["text"]
+        },
+        "reasoning": {
+            "supported_efforts": ["xhigh", "high", "medium", "low", "none"],
+            "default_effort": "xhigh"
+        },
+        "kv": {
+            "supported": ["int8"],
+            "default": "int8",
+            "experimental": []
+        },
+        "context_length": ctx_len
+    })
+}
+
+async fn handle_props(State(st): State<Arc<AppState>>) -> Json<JsonValue> {
+    let ctx_len = st.cfg.slots * st.cfg.slot_global_ctx;
+    Json(json!({
+        "total_slots": st.cfg.slots,
+        "model_alias": MODEL_ID,
+        "default_generation_settings": {
+            "n_ctx": ctx_len
+        },
+        "modalities": {
+            "vision": false,
+            "audio": false
+        },
+        "engine": "glimmer-rs"
+    }))
+}
+
+async fn handle_health(State(st): State<Arc<AppState>>) -> Json<JsonValue> {
+    let loaded = st.metrics.loaded.load(Ordering::SeqCst);
+    let loading = st.metrics.loading.load(Ordering::SeqCst);
+    let ctx_len = st.cfg.slots * st.cfg.slot_global_ctx;
+    Json(json!({
+        "status": "ok",
+        "max_context": ctx_len,
+        "model": MODEL_ID,
+        "images": false,
+        "api_key": false,
+        "loaded": loaded,
+        "loading": loading,
+        "service": "glimmer-rs",
+        "percent": null,
+        "swap": null
+    }))
+}
+
+async fn handle_models(State(st): State<Arc<AppState>>) -> Json<JsonValue> {
+    // Mesh's single-engine adapter treats every listed model as resident.
+    // Keep the status endpoint available while warming up or parked for another engine.
+    if !st.metrics.loaded.load(Ordering::SeqCst) || st.metrics.loading.load(Ordering::SeqCst) {
+        return Json(json!({"object":"list", "data":[], "models":[]}));
+    }
+    let m = model_entry(&st);
+    Json(json!({
+        "object": "list",
+        "data": [m.clone()],
+        "models": [m]
+    }))
+}
+
+async fn handle_status(State(st): State<Arc<AppState>>) -> Json<JsonValue> {
+    let loaded = st.metrics.loaded.load(Ordering::SeqCst);
+    let loading = st.metrics.loading.load(Ordering::SeqCst);
+    let asleep = st.metrics.asleep.load(Ordering::SeqCst);
+    let auto_load = st.metrics.auto_load.load(Ordering::SeqCst);
+    let external_sleep = st.metrics.external_sleep.load(Ordering::SeqCst);
+    let in_flight = st.metrics.in_flight.load(Ordering::SeqCst);
+    let running = st.metrics.running.load(Ordering::SeqCst);
+    let queued = st.metrics.queued.load(Ordering::SeqCst);
+    let reqs = st.metrics.total_requests.load(Ordering::Relaxed);
+    let last_req = st.metrics.last_request_at.load(Ordering::Relaxed);
+    let last_timings = st.metrics.last_timings.lock().unwrap().clone();
+    let ctx_len = st.cfg.slots * st.cfg.slot_global_ctx;
+
+    Json(json!({
+        "service": "glimmer-rs",
+        "model": MODEL_ID,
+        "loaded": loaded,
+        "loading": loading,
+        "load": null,
+        "asleep": asleep,
+        "auto_load": auto_load,
+        "external_sleep": external_sleep,
+        "engine": concat!("glimmer-rs-", env!("CARGO_PKG_VERSION"), "-sm120a"),
+        "started": st.metrics.started_unix,
+        "uptime_s": unix_now().saturating_sub(st.metrics.started_unix),
+        "cache_max_tokens": ctx_len,
+        "context": {
+            "native": ctx_len,
+            "max_positions": ctx_len,
+            "elastic_kv_ceiling": null
+        },
+        "concurrency": {
+            "serving": st.cfg.slots,
+            "requested": st.cfg.slots,
+            "running": running,
+            "queued": queued,
+            "preempted": 0,
+            "preemptions": 0
+        },
+        "dialects": ["/v1/chat/completions", "/v1/completions", "/v1/messages"],
+        "vision": { "enabled": false, "available": false, "error": null },
+        // Mesh uses these counters for idle verification. Include prefill in
+        // active work even before the first decode window starts.
+        "active_requests": in_flight.saturating_sub(queued).max(running),
+        "waiting_requests": queued,
+        "activity": {
+            "requests": reqs,
+            "in_flight": in_flight,
+            "last_request_at": last_req
+        },
+        "last_timings": last_timings,
+        "models": [model_entry(&st)],
+        "swap": null,
+        "startup": {
+            "state": if loading { "loading" } else { "ready" },
+            "total": 1,
+            "checked": 1,
+            "failed": []
+        }
+    }))
+}
+
+async fn handle_metrics(State(st): State<Arc<AppState>>) -> Response {
+    let running = st.metrics.running.load(Ordering::SeqCst);
+    let queued = st.metrics.queued.load(Ordering::SeqCst);
+    let total_reqs = st.metrics.total_requests.load(Ordering::Relaxed);
+    let total_toks = st.metrics.total_output_tokens.load(Ordering::Relaxed);
+    let body = format!(
+        "# HELP llamacpp:requests_processing Number of requests currently processing\n\
+         # TYPE llamacpp:requests_processing gauge\n\
+         llamacpp:requests_processing {running}\n\
+         # HELP llamacpp:requests_deferred Number of requests queued\n\
+         # TYPE llamacpp:requests_deferred gauge\n\
+         llamacpp:requests_deferred {queued}\n\
+         # HELP glimmer_requests_total Total inference requests\n\
+         # TYPE glimmer_requests_total counter\n\
+         glimmer_requests_total {total_reqs}\n\
+         # HELP glimmer_output_tokens_total Total generated tokens\n\
+         # TYPE glimmer_output_tokens_total counter\n\
+         glimmer_output_tokens_total {total_toks}\n"
+    );
+    (
+        StatusCode::OK,
+        [("content-type", "text/plain; version=0.0.4; charset=utf-8")],
+        body,
+    )
+        .into_response()
+}
+
+async fn handle_unload(State(st): State<Arc<AppState>>) -> Response {
+    let (tx, rx) = oneshot::channel();
+    if st
+        .cmd_tx
+        .send(EngineCmd::Unload {
+            is_sleep: false,
+            reply: tx,
+        })
+        .is_err()
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "worker stopped"})),
+        )
+            .into_response();
+    }
+    match rx.await {
+        Ok(Ok(())) => (StatusCode::OK, Json(json!({"status": "unloaded"}))).into_response(),
+        Ok(Err(e)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"status": "busy", "error": e})),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "worker dropped"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_sleep(State(st): State<Arc<AppState>>) -> Response {
+    let (tx, rx) = oneshot::channel();
+    if st
+        .cmd_tx
+        .send(EngineCmd::Unload {
+            is_sleep: true,
+            reply: tx,
+        })
+        .is_err()
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "worker stopped"})),
+        )
+            .into_response();
+    }
+    match rx.await {
+        Ok(Ok(())) => (StatusCode::OK, Json(json!({"status": "asleep"}))).into_response(),
+        Ok(Err(e)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"status": "busy", "error": e})),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "worker dropped"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_load_or_wake(
+    State(st): State<Arc<AppState>>,
+    status_word: &'static str,
+) -> Response {
+    let (tx, rx) = oneshot::channel();
+    if st.cmd_tx.send(EngineCmd::Load { reply: tx }).is_err() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "worker stopped"})),
+        )
+            .into_response();
+    }
+    match rx.await {
+        Ok(Ok(())) => (StatusCode::OK, Json(json!({"status": status_word}))).into_response(),
+        Ok(Err(e)) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response()
+        }
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "worker dropped"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_load(st: State<Arc<AppState>>) -> Response {
+    handle_load_or_wake(st, "loaded").await
+}
+
+async fn handle_wake(st: State<Arc<AppState>>) -> Response {
+    handle_load_or_wake(st, "awake").await
+}
+
+fn extract_stop_strings(req: &JsonValue) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(s) = req.get("stop").or_else(|| req.get("stop_sequences")) {
+        if let Some(one) = s.as_str() {
+            out.push(one.to_string());
+        } else if let Some(arr) = s.as_array() {
+            for item in arr {
+                if let Some(st) = item.as_str() {
+                    out.push(st.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn render_openai_prompt(
+    st: &AppState,
+    req: &JsonValue,
+) -> Result<(String, Vec<JsonValue>), String> {
+    let messages = req
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .ok_or("missing messages array")?;
+    let raw_tools = req
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .map(|v| v.as_slice());
+    let tools = normalize_tools(raw_tools);
+    let (tools, forced) = forced_tool_opening(req.get("tool_choice"), tools);
+    let effort = req
+        .get("reasoning_effort")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            req.get("reasoning")
+                .and_then(|r| r.get("effort"))
+                .and_then(|v| v.as_str())
+        })
+        .or_else(|| {
+            if req.get("enable_thinking").and_then(|v| v.as_bool()) == Some(false) {
+                Some("low")
+            } else {
+                None
+            }
+        });
+    let rf = req.get("response_format");
+    let prompt = st.chat.render(
+        messages,
+        if tools.is_empty() { None } else { Some(&tools) },
+        effort,
+        rf,
+        true,
+        forced.as_deref(),
+    )?;
+    Ok((prompt, tools))
+}
+
+async fn handle_apply_template(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<JsonValue>,
+) -> Response {
+    match render_openai_prompt(&st, &req) {
+        Ok((prompt, _)) => (StatusCode::OK, Json(json!({ "prompt": prompt }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn handle_tokenize(State(st): State<Arc<AppState>>, Json(req): Json<JsonValue>) -> Response {
+    let text = req
+        .get("content")
+        .or_else(|| req.get("text"))
+        .or_else(|| req.get("prompt"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let parse_special = req
+        .get("parse_special")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let tokens = st.tok.encode_with_special(text, parse_special);
+    (StatusCode::OK, Json(json!({ "tokens": tokens }))).into_response()
+}
+
+async fn handle_detokenize(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<JsonValue>,
+) -> Response {
+    let ids: Vec<i32> = req
+        .get("tokens")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_i64().map(|n| n as i32))
+                .collect()
+        })
+        .unwrap_or_default();
+    let content = st.tok.decode(&ids);
+    (StatusCode::OK, Json(json!({ "content": content }))).into_response()
+}
+
+async fn handle_mesh_count_tokens(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<JsonValue>,
+) -> Response {
+    let ctx_len = st.cfg.slots * st.cfg.slot_global_ctx;
+    let prompt = if req.get("messages").is_some() {
+        match render_openai_prompt(&st, &req) {
+            Ok((p, _)) => p,
+            Err(e) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+            }
+        }
+    } else if let Some(p) = req.get("prompt").and_then(|v| v.as_str()) {
+        p.to_string()
+    } else if let Some(inp) = req.get("input").and_then(|v| v.as_str()) {
+        inp.to_string()
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Expected messages, prompt, or input" })),
+        )
+            .into_response();
+    };
+    let count = st.tok.encode(&prompt).len();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "input_tokens": count,
+            "max_model_len": ctx_len.saturating_sub(64)
+        })),
+    )
+        .into_response()
+}
+
+fn tool_calls_to_openai_json(calls: &[ParsedToolCall]) -> Vec<JsonValue> {
+    calls
+        .iter()
+        .map(|c| {
+            json!({
+                "id": c.id,
+                "type": "function",
+                "function": {
+                    "name": c.name,
+                    "arguments": serde_json::to_string(&c.arguments).unwrap_or_else(|_| "{}".into())
+                }
+            })
+        })
+        .collect()
+}
+
+async fn handle_chat_completions(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<JsonValue>,
+) -> Response {
+    let (prompt, tools) = match render_openai_prompt(&st, &req) {
+        Ok(x) => x,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": { "message": e, "type": "invalid_request_error" } })),
+            )
+                .into_response();
+        }
+    };
+    let prompt_ids = st.tok.encode(&prompt);
+    let max_tokens = req
+        .get("max_completion_tokens")
+        .or_else(|| req.get("max_tokens"))
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize)
+        .unwrap_or(8192)
+        .clamp(1, 65536);
+    let stream = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let include_usage = req
+        .get("stream_options")
+        .and_then(|o| o.get("include_usage"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let stop_strings = extract_stop_strings(&req);
+    let prompt_len = prompt_ids.len();
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<StreamMsg>();
+    let gen_req = GenRequest {
+        prompt_ids,
+        max_tokens,
+        stop_strings,
+        tools,
+        parse_chat: true,
+        tx,
+    };
+    if st.cmd_tx.send(EngineCmd::Generate(gen_req)).is_err() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": { "message": "engine unavailable" } })),
+        )
+            .into_response();
+    }
+
+    let id = format!(
+        "chatcmpl-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..16]
+    );
+    let created = unix_now();
+
+    if stream {
+        let sse_stream = async_stream_chat(id, created, prompt_len, include_usage, rx);
+        return Sse::new(sse_stream)
+            .keep_alive(KeepAlive::default())
+            .into_response();
+    }
+
+    // Non-streaming aggregation
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut tool_calls: Vec<ParsedToolCall> = Vec::new();
+    let mut finish_reason = "stop".to_string();
+    let mut timings_opt: Option<GenTimings> = None;
+
+    while let Some(msg) = rx.recv().await {
+        match msg {
+            StreamMsg::Event(ParseEvent::Content(s)) => content.push_str(&s),
+            StreamMsg::Event(ParseEvent::Reasoning(s)) => reasoning.push_str(&s),
+            StreamMsg::Event(ParseEvent::ToolCall(tc)) => tool_calls.push(tc),
+            StreamMsg::RawText(s) => content.push_str(&s),
+            StreamMsg::Done {
+                finish_reason: fr,
+                timings,
+            } => {
+                finish_reason = fr;
+                timings_opt = Some(timings);
+                break;
+            }
+            StreamMsg::Error(e) => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": { "message": e, "type": "server_error" } })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    let mut message = Map::new();
+    message.insert("role".into(), json!("assistant"));
+    if content.is_empty() && !tool_calls.is_empty() {
+        message.insert("content".into(), JsonValue::Null);
+    } else {
+        message.insert("content".into(), json!(content));
+    }
+    if !reasoning.is_empty() {
+        message.insert("reasoning_content".into(), json!(reasoning));
+    }
+    if !tool_calls.is_empty() {
+        message.insert(
+            "tool_calls".into(),
+            json!(tool_calls_to_openai_json(&tool_calls)),
+        );
+    }
+
+    let comp_tokens = timings_opt.as_ref().map(|t| t.predicted_n).unwrap_or(0);
+    let mut resp = json!({
+        "id": id,
+        "object": "chat.completion",
+        "created": created,
+        "model": MODEL_ID,
+        "choices": [{
+            "index": 0,
+            "message": JsonValue::Object(message),
+            "finish_reason": finish_reason
+        }],
+        "usage": {
+            "prompt_tokens": prompt_len,
+            "completion_tokens": comp_tokens,
+            "total_tokens": prompt_len + comp_tokens
+        }
+    });
+    if let Some(t) = timings_opt {
+        resp.as_object_mut()
+            .unwrap()
+            .insert("timings".into(), t.to_json());
+    }
+    (StatusCode::OK, Json(resp)).into_response()
+}
+
+fn async_stream_chat(
+    id: String,
+    created: u64,
+    prompt_len: usize,
+    include_usage: bool,
+    rx: mpsc::UnboundedReceiver<StreamMsg>,
+) -> impl Stream<Item = Result<SseEvent, Infallible>> {
+    struct ChatSseState {
+        id: String,
+        created: u64,
+        prompt_len: usize,
+        include_usage: bool,
+        rx: mpsc::UnboundedReceiver<StreamMsg>,
+        sent_role: bool,
+        tool_idx: usize,
+        done: bool,
+        pending_events: VecDeque<SseEvent>,
+    }
+
+    let init = ChatSseState {
+        id,
+        created,
+        prompt_len,
+        include_usage,
+        rx,
+        sent_role: false,
+        tool_idx: 0,
+        done: false,
+        pending_events: VecDeque::new(),
+    };
+
+    futures_util::stream::unfold(init, |mut s| async move {
+        if let Some(ev) = s.pending_events.pop_front() {
+            return Some((Ok(ev), s));
+        }
+        if s.done {
+            return None;
+        }
+        if !s.sent_role {
+            s.sent_role = true;
+            let chunk = json!({
+                "id": s.id,
+                "object": "chat.completion.chunk",
+                "created": s.created,
+                "model": MODEL_ID,
+                "choices": [{
+                    "index": 0,
+                    "delta": { "role": "assistant" },
+                    "finish_reason": null
+                }]
+            });
+            return Some((Ok(SseEvent::default().data(chunk.to_string())), s));
+        }
+        while let Some(msg) = s.rx.recv().await {
+            match msg {
+                StreamMsg::Event(ParseEvent::Reasoning(txt)) => {
+                    let chunk = json!({
+                        "id": s.id,
+                        "object": "chat.completion.chunk",
+                        "created": s.created,
+                        "model": MODEL_ID,
+                        "choices": [{
+                            "index": 0,
+                            "delta": { "reasoning_content": txt },
+                            "finish_reason": null
+                        }]
+                    });
+                    return Some((Ok(SseEvent::default().data(chunk.to_string())), s));
+                }
+                StreamMsg::Event(ParseEvent::Content(txt)) | StreamMsg::RawText(txt) => {
+                    let chunk = json!({
+                        "id": s.id,
+                        "object": "chat.completion.chunk",
+                        "created": s.created,
+                        "model": MODEL_ID,
+                        "choices": [{
+                            "index": 0,
+                            "delta": { "content": txt },
+                            "finish_reason": null
+                        }]
+                    });
+                    return Some((Ok(SseEvent::default().data(chunk.to_string())), s));
+                }
+                StreamMsg::Event(ParseEvent::ToolCall(tc)) => {
+                    let idx = s.tool_idx;
+                    s.tool_idx += 1;
+                    let args_str =
+                        serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".into());
+                    let chunk = json!({
+                        "id": s.id,
+                        "object": "chat.completion.chunk",
+                        "created": s.created,
+                        "model": MODEL_ID,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": idx,
+                                    "id": tc.id,
+                                    "type": "function",
+                                    "function": { "name": tc.name, "arguments": args_str }
+                                }]
+                            },
+                            "finish_reason": null
+                        }]
+                    });
+                    return Some((Ok(SseEvent::default().data(chunk.to_string())), s));
+                }
+                StreamMsg::Done {
+                    finish_reason,
+                    timings,
+                } => {
+                    let mut final_chunk = json!({
+                        "id": s.id,
+                        "object": "chat.completion.chunk",
+                        "created": s.created,
+                        "model": MODEL_ID,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": finish_reason
+                        }],
+                        "timings": timings.to_json()
+                    });
+                    if s.include_usage {
+                        final_chunk.as_object_mut().unwrap().insert(
+                            "usage".into(),
+                            json!({
+                                "prompt_tokens": s.prompt_len,
+                                "completion_tokens": timings.predicted_n,
+                                "total_tokens": s.prompt_len + timings.predicted_n
+                            }),
+                        );
+                    }
+                    s.pending_events
+                        .push_back(SseEvent::default().data("[DONE]"));
+                    s.done = true;
+                    return Some((Ok(SseEvent::default().data(final_chunk.to_string())), s));
+                }
+                StreamMsg::Error(e) => {
+                    let err = json!({ "error": { "message": e, "type": "server_error" } });
+                    s.pending_events
+                        .push_back(SseEvent::default().data("[DONE]"));
+                    s.done = true;
+                    return Some((Ok(SseEvent::default().data(err.to_string())), s));
+                }
+            }
+        }
+        s.done = true;
+        Some((Ok(SseEvent::default().data("[DONE]")), s))
+    })
+}
+
+async fn handle_completions(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<JsonValue>,
+) -> Response {
+    let prompt = req.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+    let prompt_ids = st.tok.encode(prompt);
+    let max_tokens = req
+        .get("max_tokens")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize)
+        .unwrap_or(512)
+        .clamp(1, 65536);
+    let stream = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let stop_strings = extract_stop_strings(&req);
+    let prompt_len = prompt_ids.len();
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<StreamMsg>();
+    if st
+        .cmd_tx
+        .send(EngineCmd::Generate(GenRequest {
+            prompt_ids,
+            max_tokens,
+            stop_strings,
+            tools: Vec::new(),
+            parse_chat: false,
+            tx,
+        }))
+        .is_err()
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "engine unavailable"})),
+        )
+            .into_response();
+    }
+
+    let id = format!("cmpl-{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
+    let created = unix_now();
+
+    if stream {
+        let s = futures_util::stream::unfold(
+            (id, created, prompt_len, rx, false, VecDeque::new()),
+            |(id, created, prompt_len, mut rx, mut done, mut pend)| async move {
+                if let Some(ev) = pend.pop_front() {
+                    return Some((
+                        Ok::<SseEvent, Infallible>(ev),
+                        (id, created, prompt_len, rx, done, pend),
+                    ));
+                }
+                if done {
+                    return None;
+                }
+                while let Some(msg) = rx.recv().await {
+                    match msg {
+                        StreamMsg::RawText(txt) => {
+                            let c = json!({
+                                "id": id, "object": "text_completion", "created": created, "model": MODEL_ID,
+                                "choices": [{ "index": 0, "text": txt, "finish_reason": null }]
+                            });
+                            return Some((
+                                Ok(SseEvent::default().data(c.to_string())),
+                                (id, created, prompt_len, rx, done, pend),
+                            ));
+                        }
+                        StreamMsg::Done {
+                            finish_reason,
+                            timings,
+                        } => {
+                            let c = json!({
+                                "id": id, "object": "text_completion", "created": created, "model": MODEL_ID,
+                                "choices": [{ "index": 0, "text": "", "finish_reason": finish_reason }],
+                                "usage": { "prompt_tokens": prompt_len, "completion_tokens": timings.predicted_n, "total_tokens": prompt_len + timings.predicted_n },
+                                "timings": timings.to_json()
+                            });
+                            pend.push_back(SseEvent::default().data("[DONE]"));
+                            done = true;
+                            return Some((
+                                Ok(SseEvent::default().data(c.to_string())),
+                                (id, created, prompt_len, rx, done, pend),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                done = true;
+                Some((
+                    Ok(SseEvent::default().data("[DONE]")),
+                    (id, created, prompt_len, rx, done, pend),
+                ))
+            },
+        );
+        return Sse::new(s).keep_alive(KeepAlive::default()).into_response();
+    }
+
+    let mut text = String::new();
+    let mut finish_reason = "stop".to_string();
+    let mut timings_opt = None;
+    while let Some(msg) = rx.recv().await {
+        match msg {
+            StreamMsg::RawText(s) => text.push_str(&s),
+            StreamMsg::Done {
+                finish_reason: fr,
+                timings,
+            } => {
+                finish_reason = fr;
+                timings_opt = Some(timings);
+                break;
+            }
+            StreamMsg::Error(e) => {
+                return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e })))
+                    .into_response();
+            }
+            _ => {}
+        }
+    }
+    let comp_tokens = timings_opt.as_ref().map(|t| t.predicted_n).unwrap_or(0);
+    let mut resp = json!({
+        "id": id,
+        "object": "text_completion",
+        "created": created,
+        "model": MODEL_ID,
+        "choices": [{ "index": 0, "text": text, "finish_reason": finish_reason }],
+        "usage": { "prompt_tokens": prompt_len, "completion_tokens": comp_tokens, "total_tokens": prompt_len + comp_tokens }
+    });
+    if let Some(t) = timings_opt {
+        resp.as_object_mut()
+            .unwrap()
+            .insert("timings".into(), t.to_json());
+    }
+    (StatusCode::OK, Json(resp)).into_response()
+}
+
+/// Convert Anthropic `/v1/messages` request into OpenAI-style messages + tools
+fn anthropic_to_openai_req(req: &JsonValue) -> JsonValue {
+    let mut messages = Vec::new();
+    if let Some(sys) = req.get("system") {
+        if let Some(s) = sys.as_str() {
+            messages.push(json!({ "role": "system", "content": s }));
+        } else if let Some(arr) = sys.as_array() {
+            let joined: String = arr
+                .iter()
+                .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !joined.is_empty() {
+                messages.push(json!({ "role": "system", "content": joined }));
+            }
+        }
+    }
+    if let Some(arr) = req.get("messages").and_then(|v| v.as_array()) {
+        for m in arr {
+            let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+            if let Some(s) = m.get("content").and_then(|v| v.as_str()) {
+                messages.push(json!({ "role": role, "content": s }));
+            } else if let Some(blocks) = m.get("content").and_then(|v| v.as_array()) {
+                let mut text_parts = Vec::new();
+                let mut tool_calls = Vec::new();
+                let mut tool_results = Vec::new();
+                let mut reasoning = String::new();
+                for b in blocks {
+                    let bt = b.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    match bt {
+                        "text" => {
+                            if let Some(t) = b.get("text").and_then(|v| v.as_str()) {
+                                text_parts.push(t.to_string());
+                            }
+                        }
+                        "thinking" => {
+                            if let Some(t) = b.get("thinking").and_then(|v| v.as_str()) {
+                                reasoning.push_str(t);
+                            }
+                        }
+                        "tool_use" => {
+                            let id = b.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                            let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                            let inp = b.get("input").cloned().unwrap_or_else(|| json!({}));
+                            tool_calls.push(json!({
+                                "id": id,
+                                "type": "function",
+                                "function": { "name": name, "arguments": inp }
+                            }));
+                        }
+                        "tool_result" => {
+                            let id = b.get("tool_use_id").and_then(|v| v.as_str()).unwrap_or("");
+                            let content_str = match b.get("content") {
+                                Some(JsonValue::String(s)) => s.clone(),
+                                Some(JsonValue::Array(a)) => a
+                                    .iter()
+                                    .filter_map(|x| x.get("text").and_then(|t| t.as_str()))
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                                Some(other) => other.to_string(),
+                                None => String::new(),
+                            };
+                            tool_results.push(json!({
+                                "role": "tool",
+                                "tool_call_id": id,
+                                "content": content_str
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+                if !tool_results.is_empty() {
+                    for tr in tool_results {
+                        messages.push(tr);
+                    }
+                }
+                if !text_parts.is_empty() || !tool_calls.is_empty() || !reasoning.is_empty() {
+                    let mut obj = Map::new();
+                    obj.insert("role".into(), json!(role));
+                    obj.insert("content".into(), json!(text_parts.join("\n")));
+                    if !reasoning.is_empty() {
+                        obj.insert("reasoning_content".into(), json!(reasoning));
+                    }
+                    if !tool_calls.is_empty() {
+                        obj.insert("tool_calls".into(), json!(tool_calls));
+                    }
+                    messages.push(JsonValue::Object(obj));
+                }
+            }
+        }
+    }
+    let mut out = Map::new();
+    out.insert("messages".into(), JsonValue::Array(messages));
+    if let Some(tools) = req.get("tools").and_then(|v| v.as_array()) {
+        let converted: Vec<JsonValue> = tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": t.get("name").cloned().unwrap_or(json!("")),
+                        "description": t.get("description").cloned().unwrap_or(json!("")),
+                        "parameters": t.get("input_schema").cloned().unwrap_or_else(|| json!({}))
+                    }
+                })
+            })
+            .collect();
+        out.insert("tools".into(), JsonValue::Array(converted));
+    }
+    JsonValue::Object(out)
+}
+
+async fn handle_anthropic_count_tokens(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<JsonValue>,
+) -> Response {
+    let oai = anthropic_to_openai_req(&req);
+    match render_openai_prompt(&st, &oai) {
+        Ok((prompt, _)) => {
+            let n = st.tok.encode(&prompt).len();
+            (StatusCode::OK, Json(json!({ "input_tokens": n }))).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn handle_anthropic_messages(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<JsonValue>,
+) -> Response {
+    let oai = anthropic_to_openai_req(&req);
+    let (prompt, tools) = match render_openai_prompt(&st, &oai) {
+        Ok(x) => x,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    };
+    let prompt_ids = st.tok.encode(&prompt);
+    let prompt_len = prompt_ids.len();
+    let max_tokens = req
+        .get("max_tokens")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize)
+        .unwrap_or(4096)
+        .clamp(1, 65536);
+    let stop_strings = extract_stop_strings(&req);
+    let (tx, mut rx) = mpsc::unbounded_channel::<StreamMsg>();
+    if st
+        .cmd_tx
+        .send(EngineCmd::Generate(GenRequest {
+            prompt_ids,
+            max_tokens,
+            stop_strings,
+            tools,
+            parse_chat: true,
+            tx,
+        }))
+        .is_err()
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "engine unavailable" })),
+        )
+            .into_response();
+    }
+
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut tool_calls = Vec::new();
+    let mut stop_reason = "end_turn".to_string();
+    let mut out_tokens = 0usize;
+    while let Some(msg) = rx.recv().await {
+        match msg {
+            StreamMsg::Event(ParseEvent::Content(s)) => content.push_str(&s),
+            StreamMsg::Event(ParseEvent::Reasoning(s)) => reasoning.push_str(&s),
+            StreamMsg::Event(ParseEvent::ToolCall(tc)) => tool_calls.push(tc),
+            StreamMsg::Done {
+                finish_reason,
+                timings,
+            } => {
+                out_tokens = timings.predicted_n;
+                stop_reason = match finish_reason.as_str() {
+                    "tool_calls" => "tool_use".into(),
+                    "length" => "max_tokens".into(),
+                    _ => "end_turn".into(),
+                };
+                break;
+            }
+            StreamMsg::Error(e) => {
+                return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e })))
+                    .into_response();
+            }
+            _ => {}
+        }
+    }
+    let mut blocks = Vec::new();
+    if !reasoning.is_empty() {
+        blocks.push(json!({ "type": "thinking", "thinking": reasoning }));
+    }
+    if !content.is_empty() {
+        blocks.push(json!({ "type": "text", "text": content }));
+    }
+    for tc in tool_calls {
+        blocks.push(json!({
+            "type": "tool_use",
+            "id": tc.id,
+            "name": tc.name,
+            "input": tc.arguments
+        }));
+    }
+    let id = format!("msg_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "id": id,
+            "type": "message",
+            "role": "assistant",
+            "model": MODEL_ID,
+            "content": blocks,
+            "stop_reason": stop_reason,
+            "usage": { "input_tokens": prompt_len, "output_tokens": out_tokens }
+        })),
+    )
+        .into_response()
+}
+
+pub fn run_server(cfg: ServerConfig) {
+    let mf = Arc::new(BasaltMmap::open(&cfg.model_path).expect("open basalt model"));
+    let tok = Arc::new(BpeTokenizer::from_basalt(&mf).expect("load tokenizer"));
+    let chat = Arc::new(ChatRenderer::from_basalt(&mf).expect("load chat_template.jinja"));
+
+    let metrics = Arc::new(SharedMetrics {
+        started_unix: unix_now(),
+        loaded: AtomicBool::new(false),
+        loading: AtomicBool::new(true),
+        asleep: AtomicBool::new(false),
+        auto_load: AtomicBool::new(true),
+        external_sleep: AtomicBool::new(false),
+        in_flight: AtomicUsize::new(0),
+        running: AtomicUsize::new(0),
+        queued: AtomicUsize::new(0),
+        total_requests: AtomicU64::new(0),
+        total_output_tokens: AtomicU64::new(0),
+        last_request_at: AtomicU64::new(0),
+        last_timings: Mutex::new(None),
+    });
+
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<EngineCmd>();
+
+    let w_mf = mf.clone();
+    let w_tok = tok.clone();
+    let w_cfg = cfg.clone();
+    let w_metrics = metrics.clone();
+    std::thread::Builder::new()
+        .name("glimmer-gpu-worker".into())
+        .spawn(move || {
+            // A dead worker would leave a healthy-looking HTTP server with no GPU.
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                engine_worker_loop(w_mf, w_tok, w_cfg, w_metrics, cmd_rx)
+            }))
+            .is_err()
+            {
+                std::process::exit(1);
+            }
+        })
+        .expect("spawn gpu worker");
+
+    let state = Arc::new(AppState {
+        cfg: cfg.clone(),
+        tok,
+        chat,
+        cmd_tx,
+        metrics,
+    });
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    rt.block_on(async move {
+        let app = Router::new()
+            .route("/health", get(handle_health))
+            .route("/props", get(handle_props))
+            .route("/v1/models", get(handle_models))
+            .route("/v1/status", get(handle_status))
+            .route("/metrics", get(handle_metrics))
+            .route("/unload", post(handle_unload))
+            .route("/load", post(handle_load))
+            .route("/sleep", post(handle_sleep))
+            .route("/wake", post(handle_wake))
+            .route("/apply-template", post(handle_apply_template))
+            .route("/tokenize", post(handle_tokenize))
+            .route("/detokenize", post(handle_detokenize))
+            .route("/v1/mesh/count_tokens", post(handle_mesh_count_tokens))
+            .route("/v1/chat/completions", post(handle_chat_completions))
+            .route("/v1/completions", post(handle_completions))
+            .route("/v1/messages", post(handle_anthropic_messages))
+            .route(
+                "/v1/messages/count_tokens",
+                post(handle_anthropic_count_tokens),
+            )
+            .route("/v1/v1/messages", post(handle_anthropic_messages))
+            .route(
+                "/v1/v1/messages/count_tokens",
+                post(handle_anthropic_count_tokens),
+            )
+            .with_state(state);
+
+        let addr = format!("{}:{}", cfg.host, cfg.port);
+        let listener = tokio::net::TcpListener::bind(&addr)
+            .await
+            .unwrap_or_else(|e| panic!("bind {addr} failed: {e}"));
+        eprintln!(
+            "[glimmer-rs serve] Listening on http://{addr} (model={MODEL_ID}, slots={}, ctx={})",
+            cfg.slots,
+            cfg.slots * cfg.slot_global_ctx
+        );
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = tokio::signal::ctrl_c().await;
+            })
+            .await
+            .expect("axum serve");
+    });
+}

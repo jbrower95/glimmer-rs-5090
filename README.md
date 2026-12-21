@@ -64,7 +64,9 @@ Built to push the RTX 5090 to its physical silicon limits across single-stream l
 glimmer-rs/
 ├── build.rs                # Compiles Blackwell sm_120a CUDA kernels via nvcc (PTX 9.2)
 ├── src/
-│   ├── main.rs             # CLI & benchmark suites (hw-bench, verify, bench-exp, bench-all)
+│   ├── main.rs             # CLI, HTTP server entry point and benchmark suites
+│   ├── server.rs           # Request scheduling, streaming, metrics and lifecycle
+│   ├── chat.rs             # Chat templates, recipient parsing and tool calls
 │   ├── basalt_loader.rs    # Zero-copy mmap loader for .basalt NVFP4 checkpoints
 │   ├── tokenizer.rs        # Native Rust BPE tokenizer loaded from checkpoint metadata
 │   ├── cuda_ffi.rs         # Zero-overhead CUDA Runtime, Graph, and kernel FFI bindings
@@ -99,6 +101,47 @@ export CUDA_HOME=/usr/local/cuda
 
 cargo build --release
 ```
+
+### Serving Glimmer locally
+
+The server reads the tokenizer, chat template and weights from a single
+`.basalt` file. It runs independently of the Basalt server. Keep the listener
+on loopback because the inference and model lifecycle endpoints have no
+built-in authentication.
+
+```bash
+export GLIMMER_MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4.basalt
+./target/release/glimmer-rs serve --host 127.0.0.1 --port 8090 \
+  --slots 16 --slot-ctx 65536 --reserve-answer
+```
+
+The 16 slots share 1,048,576 context tokens. A long prompt can occupy
+multiple contiguous slots, reducing concurrency. The API supports text
+input and output. The optional `--reserve-answer` flag switches from
+reasoning to the answer at the first decode window crossing half the
+output budget if the model is still reasoning. This applies to chat
+without tools. The control tokens count toward the original output limit.
+
+Use this backend block in the Mesh configuration and keep clients pointed
+at Mesh. The `llama-cpp` adapter verifies slot capacity through `/props`.
+The model owner remains `glimmer-rs`.
+
+```json
+{
+  "backend": {
+    "kind": "llama-cpp",
+    "url": "http://127.0.0.1:8090",
+    "slots": 16,
+    "tokenizer_path": "/v1/mesh/count_tokens",
+    "idle_path": "/v1/status"
+  }
+}
+```
+
+Once `/v1/status` reports `loaded: true`, check the live server with
+`python3 tests/serve_smoke.py`. The test sends a short generation to the
+local GPU. Run `mesh doctor` to verify registration. During startup and
+after an unload, `/v1/models` omits the model until it is ready to serve.
 
 ### Running Benchmarks & Verification
 
