@@ -687,6 +687,8 @@ __global__ void __launch_bounds__(256, 2) gqa_flash_decode_q16_wmma_kernel(
         } else {
             const int qp0 = pos0 + tile + r0;
             const int qp1 = pos0 + tile + r1;
+            const int lqp0 = tree ? (pos0 + __popc(path0) - 1) : qp0;
+            const int lqp1 = tree ? (pos0 + __popc(path1) - 1) : qp1;
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 float2 f0 = __half22float2(*reinterpret_cast<__half2*>(&Sh[j][0]));
@@ -694,10 +696,10 @@ __global__ void __launch_bounds__(256, 2) gqa_flash_decode_q16_wmma_kernel(
                 int c0 = j * 8 + t_lane * 2;
                 int kp0 = kt + c0;
                 int kp1 = kp0 + 1;
-                S0[2 * j]     = (r0 < n_r && c0 < tlen && kp0 <= qp0 && answer_tree::visible(path0, kp0 - pos0) && (window_size == 0 || qp0 - kp0 < window_size)) ? f0.x : -1e30f;
-                S0[2 * j + 1] = (r0 < n_r && (c0 + 1) < tlen && kp1 <= qp0 && answer_tree::visible(path0, kp1 - pos0) && (window_size == 0 || qp0 - kp1 < window_size)) ? f0.y : -1e30f;
-                S1[2 * j]     = (r1 < n_r && c0 < tlen && kp0 <= qp1 && answer_tree::visible(path1, kp0 - pos0) && (window_size == 0 || qp1 - kp0 < window_size)) ? f1.x : -1e30f;
-                S1[2 * j + 1] = (r1 < n_r && (c0 + 1) < tlen && kp1 <= qp1 && answer_tree::visible(path1, kp1 - pos0) && (window_size == 0 || qp1 - kp1 < window_size)) ? f1.y : -1e30f;
+                S0[2 * j]     = (r0 < n_r && c0 < tlen && kp0 <= qp0 && answer_tree::visible(path0, kp0 - pos0) && (window_size == 0 || lqp0 - kp0 < window_size)) ? f0.x : -1e30f;
+                S0[2 * j + 1] = (r0 < n_r && (c0 + 1) < tlen && kp1 <= qp0 && answer_tree::visible(path0, kp1 - pos0) && (window_size == 0 || lqp0 - kp1 < window_size)) ? f0.y : -1e30f;
+                S1[2 * j]     = (r1 < n_r && c0 < tlen && kp0 <= qp1 && answer_tree::visible(path1, kp0 - pos0) && (window_size == 0 || lqp1 - kp0 < window_size)) ? f1.x : -1e30f;
+                S1[2 * j + 1] = (r1 < n_r && (c0 + 1) < tlen && kp1 <= qp1 && answer_tree::visible(path1, kp1 - pos0) && (window_size == 0 || lqp1 - kp1 < window_size)) ? f1.y : -1e30f;
                 row_max0 = fmaxf(row_max0, fmaxf(S0[2 * j], S0[2 * j + 1]));
                 row_max1 = fmaxf(row_max1, fmaxf(S1[2 * j], S1[2 * j + 1]));
             }

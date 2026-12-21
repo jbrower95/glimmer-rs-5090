@@ -122,23 +122,21 @@ reasoning to the answer at the first decode window crossing half the
 output budget if the model is still reasoning. This applies to chat
 without tools. The control tokens count toward the original output limit.
 
-With answer budgeting enabled, a single chat sequence fitting within
-the 2,048-token sliding window can use tree speculation. For output
-limits up to 256 tokens the tree runs from the start. For larger limits
-the engine retains the original linear reasoning path until the forced
-answer transition. This preserves the timing of the cutoff in longer
-deliberations. The tree drafter reads raw dequantized embeddings. The
-target and linear drafter retain their embedding RMSNorm.
+Both linear and 32-row tree drafters use raw unnormalized token embeddings
+(`glimmer_draft_embed`), matching Muse-Glimmer's DFlash2 training recipe, while
+the target model retains embedding RMSNorm.
 
-The GPU ranks continuations by cumulative log probability with a
-small bonus per edge. Each 16-position DFlash block supplies candidates
-for up to 15 steps. The target verifies the anchor and 31 guesses
-together using two attention tiles. Each row sees only its ancestors and
-itself. The engine commits a single matching path plus the next prediction,
-at most 16 tokens per pass. Verification splits the prefix into fixed
-64-token tiles so the GPU can fuse attention merging, gating and FP4
-packing even on short prompts.
-Batches, tool calls and longer contexts use linear drafts.
+For single-sequence requests up to 32,768 context tokens (chat, coding, tool
+calls, and raw completions), the GPU ranks continuations by cumulative log
+probability with a small bonus per edge. Each 16-position DFlash block supplies
+candidates for up to 15 steps. The target verifies the anchor and 31 guesses
+together using two attention tiles, with 21-bit logical / 5-bit delta position
+encoding (supporting >1M context) and a 2,112-cell sliding KV ring (`2048 + 64`
+guard cells) so tree writes and KV compaction wrap cleanly across the 2,048-token
+sliding window without colliding with live keys. Each row sees only its ancestors
+and itself, and sliding-window masking uses each node's true logical depth. The
+engine commits a single matching path plus the next prediction (at most 16 tokens
+per pass). Batches (`B >= 2`) and contexts above 32,768 tokens use linear drafts.
 
 Set `"answer_tree": false` on a chat request to compare linear decoding
 with the same answer budget. Greedy wording can differ across the two

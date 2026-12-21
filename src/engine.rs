@@ -215,8 +215,9 @@ impl GlimmerEngine {
         );
 
         // Allocate hybrid KV caches (39 sliding rings + 13 global caches)
-        // Use 2048 ring cap when max_slots >= 16 so 32 DFlash2 agents and 256 raw agents fit easily in 32GB VRAM!
-        let sliding_cap = if max_slots >= 16 { SLIDING_WINDOW } else { SLIDING_RING_CAP };
+        // Reserve +64 guard cells on sliding rings (2112 >= 2048 + 32) so 32-row tree & 16-row linear
+        // draft writes never collide with any live token in the 2048-token sliding window!
+        let sliding_cap = if max_slots >= 16 { SLIDING_WINDOW + 64 } else { SLIDING_RING_CAP };
         let mut kv_layers = Vec::with_capacity(N_LAYERS);
         let elem_bytes = if kv_is_int8 { 1usize } else { 2usize };
         for l in 0..N_LAYERS {

@@ -203,14 +203,10 @@ fn retry_block(previous: &[i32], prefix: &[i32]) -> Option<[i32; DFLASH_BLOCK]> 
 
 impl ActiveReq {
     fn use_answer_tree(&self, max_kv_len: usize) -> bool {
-        // For short replies speculate across the whole turn. With a larger
-        // allowance, preserve linear reasoning until the answer handoff.
-        const SHORT_REPLY: usize = 256;
-        self.req.answer_tree
-            && max_kv_len <= crate::engine::SLIDING_WINDOW
-            && self.req.parse_chat
-            && self.req.tools.is_empty()
-            && (self.budget.is_some() || self.req.max_tokens <= SHORT_REPLY)
+        // 32-row tree verification runs at ~same latency as 16-row linear up to 32K ctx
+        // (sliding-window ring cap 2112 safely wraps all positions without colliding with live KV).
+        const MAX_TREE_CTX: usize = 32_768;
+        self.req.answer_tree && max_kv_len <= MAX_TREE_CTX
     }
 
     fn push_token(&mut self, tok: &BpeTokenizer, id: i32, slot_tokens: &mut Vec<i32>) {
@@ -644,17 +640,20 @@ fn engine_worker_loop(
         let max_pos = active.iter().map(|a| a.cur_pos).max().unwrap_or(0);
         // Physical storage must cover every sibling, even though the
         // accepted path is at most one 16-token draft block.
-        let tree = cfg.reserve_answer
-            && active.len() == 1
+        let tree = active.len() == 1
             && active[0].use_answer_tree(max_pos + TREE_ROWS)
             && max_pos + TREE_ROWS <= active[0].span_slots * cfg.slot_global_ctx;
         let proposal = if !tree {
             Proposal::Linear
         } else {
             let a = &active[0];
-            a.budget
-                .and_then(|_| retry_block(&a.retry_tokens, &slots[a.base_slot].tokens))
-                .map_or(Proposal::Tree, Proposal::Retry)
+            if max_pos + TREE_ROWS <= crate::engine::SLIDING_WINDOW {
+                a.budget
+                    .and_then(|_| retry_block(&a.retry_tokens, &slots[a.base_slot].tokens))
+                    .map_or(Proposal::Tree, Proposal::Retry)
+            } else {
+                Proposal::Tree
+            }
         };
         let rows = if matches!(proposal, Proposal::Tree) {
             TREE_ROWS

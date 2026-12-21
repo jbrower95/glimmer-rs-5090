@@ -10,11 +10,13 @@ __device__ __forceinline__ bool visible(unsigned mask, int offset) {
     return offset < 0 || ((mask >> (offset & 31)) & 1u);
 }
 
-// Negative entries carry both the physical cell and the logical token
-// position. Tree verification only runs before the sliding window wraps.
+// Negative entries pack 21-bit logical position (up to 2,097,151 > 1M ctx)
+// and 5-bit non-negative delta = cell - logical (0..31).
 __host__ __device__ constexpr int encode(int cell, int logical) {
-    return ~((logical << 16) | cell);
+    return ~(((cell - logical) << 21) | logical);
 }
-__device__ __forceinline__ int cell(int x) { return x < 0 ? (~x & 65535) : x; }
-__device__ __forceinline__ int logical(int x) { return x < 0 ? (~x >> 16) : x; }
+__device__ __forceinline__ int logical(int x) { return x < 0 ? (~x & 0x1FFFFF) : x; }
+__device__ __forceinline__ int cell(int x) {
+    return x < 0 ? ((~x & 0x1FFFFF) + ((~x >> 21) & 31)) : x;
+}
 }

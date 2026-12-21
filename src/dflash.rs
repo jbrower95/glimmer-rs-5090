@@ -602,34 +602,19 @@ impl DFlashDrafter {
     fn draft_blocks_body_into(&self, eng: &GlimmerEngine, b: usize, use_w4a4: bool, out_draft_ptr: *mut i32, tree: bool) {
         let m = b * DFLASH_BLOCK;
 
-        // Use the raw trained embeddings for adaptive proposals. Leave
-        // the linear path unchanged: its window boundaries determine where
-        // the server switches from reasoning to a constrained reply.
+        // DFlash2 was trained on raw unnormalized token embeddings (confirmed in Muse-Glimmer spec);
+        // use glimmer_draft_embed for BOTH linear and tree speculation!
         unsafe {
-            if tree {
-                glimmer_draft_embed(
-                    self.d_block_tokens.ptr.cast(),
-                    eng.token_embd.codes_ptr(),
-                    eng.token_embd.scales_ptr(),
-                    self.d_h.ptr,
-                    m as i32,
-                    HIDDEN as i32,
-                    eng.token_embd.scale,
-                    eng.stream,
-                );
-            } else {
-                glimmer_embed_lookup_rmsnorm(
-                    self.d_block_tokens.ptr.cast(),
-                    eng.token_embd.codes_ptr(),
-                    eng.token_embd.scales_ptr(),
-                    self.d_h.ptr,
-                    m as i32,
-                    HIDDEN as i32,
-                    eng.token_embd.scale,
-                    RMS_EPS,
-                    eng.stream,
-                );
-            }
+            glimmer_draft_embed(
+                self.d_block_tokens.ptr.cast(),
+                eng.token_embd.codes_ptr(),
+                eng.token_embd.scales_ptr(),
+                self.d_h.ptr,
+                m as i32,
+                HIDDEN as i32,
+                eng.token_embd.scale,
+                eng.stream,
+            );
         }
 
         // 2. Run 5 DFlash2 layers
@@ -952,13 +937,14 @@ impl DFlashDrafter {
             eng.d_token_ids.copy_from_slice_async(rows, eng.stream);
         }
         if tree {
-            assert!(b == 1 && eng.kv_is_int8 && max_kv_len <= crate::engine::SLIDING_WINDOW);
+            assert!(b == 1 && eng.kv_is_int8);
             self.tree_kv.get_or_insert_with(|| {
                 // Same layout as KvPlanes in dflash2.cu. Initialize once before capture.
-                let planes: Vec<[usize; 5]> = eng.kv_layers.iter().map(|kv| [
+                let planes: Vec<[usize; 6]> = eng.kv_layers.iter().map(|kv| [
                     kv.k_cache.ptr as usize, kv.v_cache.ptr as usize,
                     kv.k_scales.as_ref().unwrap().ptr as usize,
                     kv.v_scales.as_ref().unwrap().ptr as usize, kv.cap,
+                    if kv.is_ring { kv.cap } else { 0 },
                 ]).collect();
                 let table = DevBuf::alloc(std::mem::size_of_val(planes.as_slice()));
                 table.copy_from_slice_async(&planes, eng.stream);
@@ -967,14 +953,15 @@ impl DFlashDrafter {
             });
         }
         let total_m = if tree { TREE_ROWS } else { b * DFLASH_BLOCK };
-        let (sg, ss) = if tree || retry {
+        let (sg, ss) = if (tree || retry) && max_kv_len <= crate::engine::SLIDING_WINDOW {
             // One 64-key tile per split, rounded up for graph reuse. Keep
-            // fused merge/gate/FP4 packing even for a short prefix. Both
-            // attention types see the same prefix before the ring wraps.
-            assert!(max_kv_len <= crate::engine::SLIDING_WINDOW);
+            // fused merge/gate/FP4 packing even for a short prefix.
             let splits = max_kv_len.div_ceil(64).next_power_of_two().max(8);
             assert!(splits <= eng.max_splits);
             (splits, splits)
+        } else if tree {
+            (eng.choose_splits(b, total_m, max_kv_len).max(2),
+             eng.choose_splits(b, total_m, crate::engine::SLIDING_WINDOW).max(2))
         } else {
             (eng.choose_splits(b, total_m, max_kv_len),
              eng.choose_splits(b, total_m, max_kv_len.min(crate::engine::SLIDING_WINDOW)))

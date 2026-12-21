@@ -910,12 +910,14 @@ __global__ void answer_tree_accept(
 
 // Accepted paths may be noncontiguous. One block per layer gathers all
 // selected cells before writing any of them back, including INT8 scales.
+// ring_cap > 0 wraps sliding-window ring layers cleanly; ring_cap == 0 is linear global KV.
 struct KvPlanes {
     uint4 *k, *v;
     uint64_t *ks, *vs;
     size_t cap;
+    size_t ring_cap;
 };
-static_assert(sizeof(KvPlanes) == 5 * sizeof(size_t));
+static_assert(sizeof(KvPlanes) == 6 * sizeof(size_t));
 __global__ void answer_tree_promote(
     const KvPlanes* layers, const int32_t* seq, const int32_t* positions
 ) {
@@ -929,13 +931,15 @@ __global__ void answer_tree_promote(
     uint4 data;
     uint64_t ks, vs;
     if (move) {
-        const size_t src = base + start + row;
+        const size_t src_off = kv.ring_cap ? (size_t)((start + row) % kv.ring_cap) : (size_t)(start + row);
+        const size_t src = base + src_off;
         data = plane[src * 16 + lane % 16];
         if (!lane) { ks = kv.ks[src]; vs = kv.vs[src]; }
     }
     __syncthreads();
     if (move) {
-        const size_t dst = base + positions[row];
+        const size_t dst_off = kv.ring_cap ? (size_t)(positions[row] % kv.ring_cap) : (size_t)positions[row];
+        const size_t dst = base + dst_off;
         plane[dst * 16 + lane % 16] = data;
         if (!lane) { kv.ks[dst] = ks; kv.vs[dst] = vs; }
     }

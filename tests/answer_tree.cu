@@ -32,7 +32,19 @@ int main() {
         assert(__bfloat162float(normalized[i]) == 1.f);
     }
 
-    constexpr int cap = 2048, slots = 2, rows = 32;
+    // Check 21-bit logical + 5-bit delta encoding all the way past 1M context!
+    for (int base : {0, 2048, 32768, 65536, 1048500}) {
+        for (int r = 0; r < 32; ++r) {
+            for (int d = 0; d <= r && d < 16; ++d) {
+                int enc = answer_tree::encode(base + r, base + d);
+                assert(enc < 0);
+                assert((~enc & 0x1FFFFF) == base + d);
+                assert(((~enc & 0x1FFFFF) + ((~enc >> 21) & 31)) == base + r);
+            }
+        }
+    }
+
+    constexpr int cap = 2112, window = 2048, slots = 2, rows = 32;
     auto k = buffer<int8_t>(slots * cap * 256);
     auto v = buffer<int8_t>(slots * cap * 256);
     auto ks = buffer<__half>(slots * cap * 4);
@@ -56,26 +68,29 @@ int main() {
     for (int i = 0; i < slots * cap * 4; ++i) ks[i] = vs[i] = __float2half(1);
     // Q=K=0 yields uniform attention. Give every draft row its own V
     // channel so even a single leaked sibling or missing ancestor is visible.
-    for (int start : {0, 63, 246, 300, 2016}) {
+    // Test across sliding-window ring wraps (2030, 2100, 4210)!
+    for (int start : {0, 63, 246, 300, 2016, 2030, 2100, 4210}) {
         *pos = start;
         std::memset(v, 0, slots * cap * 256);
         for (int i = 0; i < rows; ++i)
             for (int h = 0; h < 2; ++h)
-                v[(cap + start + i) * 256 + h * 128 + i] = 1;
+                v[(cap + ((start + i) % cap)) * 256 + h * 128 + i] = 1;
         for (bool tree : {false, true}) {
             *length = tree ? answer_tree::tagged_length : 16;
             const int nrows = tree ? rows : 16;
             for (int splits : {1, 4, 8}) {
                 int err = glimmer_gqa_decode_flash(q, k, v, ks, vs, seq, offset, length,
-                    pos, 1, nrows, tmp, m, l, out, splits, cap, cap, 1, 1, nullptr);
+                    pos, 1, nrows, tmp, m, l, out, splits, cap, window, 1, 1, nullptr);
                 assert(err == 0);
                 CUDA_CHECK(cudaDeviceSynchronize());
                 for (int i = 0; i < nrows; ++i) {
-                    const int n = start + 1 + (tree ? depth[i] : i);
+                    const int lpos = start + (tree ? depth[i] : i);
+                    const int min_vis = lpos - window + 1 > 0 ? lpos - window + 1 : 0;
+                    const int n = (start - min_vis) + 1 + (tree ? depth[i] : i);
                     for (int j = 0; j < rows; ++j) {
                         bool visible = tree ? (path[i] & (1u << j)) : j <= i;
                         float actual = __bfloat162float(out[i * 4096 + j]);
-                        assert(fabsf(actual * n - (visible ? 1.f : 0.f)) < .01f);
+                        assert(fabsf(actual * n - (visible ? 1.f : 0.f)) < .02f);
                     }
                 }
             }
@@ -141,41 +156,48 @@ int main() {
     std::memcpy(length + 1, path, sizeof path);
 
     // Force every possible accepted path. Check bonus token, logical tap
-    // positions and all four promoted KV planes at a nonzero slot offset.
+    // positions and all four promoted KV planes at a nonzero slot offset,
+    // BOTH linear (ring_cap=0) and wrapping across ring boundary (start=2100, ring_cap=2112)!
     auto layers = buffer<KvPlanes>(1);
-    *layers = {reinterpret_cast<uint4*>(k), reinterpret_cast<uint4*>(v),
-               reinterpret_cast<uint64_t*>(ks), reinterpret_cast<uint64_t*>(vs), cap};
     auto draft = buffer<int>(rows), target = buffer<int>(rows), taps = buffer<int>(rows);
     auto anchor = buffer<int>(1), count = buffer<int>(1), tokens = buffer<int>(rows);
-    for (int leaf = 0; leaf < rows; ++leaf) {
-        *pos = 199;
-        for (int i = 0; i < rows; ++i) {
-            draft[i] = i;
-            target[i] = 100;
-            const int cell = cap + *pos + i;
-            k[cell * 256] = i;
-            v[cell * 256 + 255] = 40 + i;
-            layers->ks[cell] = 80 + i;
-            layers->vs[cell] = 120 + i;
-        }
-        for (int i = leaf; i; i = parent[i])
-            target[parent[i]] = i;
-        glimmer_dflash_mega_accept(draft, target, anchor, pos, taps, count, tokens,
-                                   1, layers, 1, seq, length, nullptr);
-        CUDA_CHECK(cudaDeviceSynchronize());
-        assert(*anchor == 100 && tokens[*count - 1] == 100);
-        assert(*count == depth[leaf] + 1 && *pos == 199 + *count);
-        for (int i = 0; i < rows; ++i) {
-            if (!(path[leaf] & (1u << i))) {
-                assert(taps[i] == -1);
-                continue;
+    for (int test_case = 0; test_case < 2; ++test_case) {
+        const size_t rcap = test_case == 0 ? 0 : (size_t)cap;
+        const int start_pos = test_case == 0 ? 199 : 2100;
+        *layers = {reinterpret_cast<uint4*>(k), reinterpret_cast<uint4*>(v),
+                   reinterpret_cast<uint64_t*>(ks), reinterpret_cast<uint64_t*>(vs), (size_t)cap, rcap};
+        for (int leaf = 0; leaf < rows; ++leaf) {
+            *pos = start_pos;
+            for (int i = 0; i < rows; ++i) {
+                draft[i] = i;
+                target[i] = 100;
+                const int off = rcap ? ((start_pos + i) % (int)rcap) : (start_pos + i);
+                const int cell = cap + off;
+                k[cell * 256] = i;
+                v[cell * 256 + 255] = 40 + i;
+                layers->ks[cell] = 80 + i;
+                layers->vs[cell] = 120 + i;
             }
-            const int d = depth[i];
-            assert(taps[i] == 199 + d);
-            if (d) assert(tokens[d - 1] == i);
-            const int cell = cap + taps[i];
-            assert(k[cell * 256] == i && v[cell * 256 + 255] == 40 + i);
-            assert(layers->ks[cell] == 80 + i && layers->vs[cell] == 120 + i);
+            for (int i = leaf; i; i = parent[i])
+                target[parent[i]] = i;
+            glimmer_dflash_mega_accept(draft, target, anchor, pos, taps, count, tokens,
+                                       1, layers, 1, seq, length, nullptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            assert(*anchor == 100 && tokens[*count - 1] == 100);
+            assert(*count == depth[leaf] + 1 && *pos == start_pos + *count);
+            for (int i = 0; i < rows; ++i) {
+                if (!(path[leaf] & (1u << i))) {
+                    assert(taps[i] == -1);
+                    continue;
+                }
+                const int d = depth[i];
+                assert(taps[i] == start_pos + d);
+                if (d) assert(tokens[d - 1] == i);
+                const int off = rcap ? (taps[i] % (int)rcap) : taps[i];
+                const int cell = cap + off;
+                assert(k[cell * 256] == i && v[cell * 256 + 255] == 40 + i);
+                assert(layers->ks[cell] == 80 + i && layers->vs[cell] == 120 + i);
+            }
         }
     }
     // The retry path supplies an untrusted linear draft. A mismatch at

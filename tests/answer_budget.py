@@ -43,7 +43,9 @@ class BudgetTest(unittest.TestCase):
 
     def test_long_context(self):
         prefix = "Background details follow. " + "The waves were calm. " * 500 + "\n"
-        self.assertEqual(self.complete(prefix)["tree_windows"], 0)
+        # Tree speculation now wraps sliding-window KV cleanly past 2048 tokens!
+        self.assertGreater(self.complete(prefix)["tree_windows"], 0)
+        self.assertEqual(self.complete(prefix, answer_tree=False)["tree_windows"], 0)
 
 
 if __name__ == "__main__":
