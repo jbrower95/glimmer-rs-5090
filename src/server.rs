@@ -185,17 +185,14 @@ struct ActiveReq {
 
 impl ActiveReq {
     fn use_answer_tree(&self, max_kv_len: usize) -> bool {
-        let Some(budget) = self.budget else {
-            return false;
-        };
-        if !self.req.answer_tree || max_kv_len > crate::engine::SLIDING_WINDOW {
-            return false;
-        }
-        // A linear draft can commit up to 16 tokens. Keep that advantage
-        // when a predictable answer consistently fills most of the tree.
-        let after = self.windows - budget.windows_before;
-        let tokens = self.generated_count - budget.tokens_before - budget.header_tokens - 1;
-        after < 3 || tokens < 5 * after
+        // For short replies speculate across the whole turn. With a larger
+        // allowance, preserve linear reasoning until the answer handoff.
+        const SHORT_REPLY: usize = 256;
+        self.req.answer_tree
+            && max_kv_len <= crate::engine::SLIDING_WINDOW
+            && self.req.parse_chat
+            && self.req.tools.is_empty()
+            && (self.budget.is_some() || self.req.max_tokens <= SHORT_REPLY)
     }
 
     fn push_token(&mut self, tok: &BpeTokenizer, id: i32, slot_tokens: &mut Vec<i32>) {
@@ -596,7 +593,7 @@ fn engine_worker_loop(
         let ctx_lens: Vec<i32> = active.iter().map(|a| a.cur_pos as i32).collect();
         let max_kv_len = active.iter().map(|a| a.cur_pos).max().unwrap_or(0) + DFLASH_BLOCK;
 
-        let tree = active.len() == 1 && active[0].use_answer_tree(max_kv_len);
+        let tree = cfg.reserve_answer && active.len() == 1 && active[0].use_answer_tree(max_kv_len);
         let committed_batch = df.step_mega_batch(
             eng,
             &seq_ids,
@@ -615,8 +612,8 @@ fn engine_worker_loop(
             let a = &mut active[i];
             let n_commit = committed.len();
             a.windows += 1;
-            if tree {
-                a.budget.as_mut().unwrap().tree_windows += 1;
+            if let (true, Some(budget)) = (tree, a.budget.as_mut()) {
+                budget.tree_windows += 1;
             }
             a.draft_offered += DFLASH_BLOCK - 1;
             a.draft_accepted += n_commit.saturating_sub(1);

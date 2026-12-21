@@ -122,21 +122,30 @@ reasoning to the answer at the first decode window crossing half the
 output budget if the model is still reasoning. This applies to chat
 without tools. The control tokens count toward the original output limit.
 
-After that switch, a single active sequence fitting within the 2,048-token
-sliding window can use tree speculation. The target verifies a six-token
-primary path and alternatives in the same 16 rows. Only the verified path
-is committed. Batches, longer contexts and consistently predictable answers
-use linear drafts. The choice is reevaluated each window.
+With answer budgeting enabled, a single chat sequence fitting within
+the 2,048-token sliding window can use tree speculation. For output
+limits up to 256 tokens the tree runs from the start. For larger limits
+the engine retains the original linear reasoning path until the forced
+answer transition. This preserves the timing of the cutoff in longer
+deliberations. The tree drafter reads raw dequantized embeddings. The
+target and linear drafter retain their embedding RMSNorm.
+
+At each step the GPU ranks partial continuations by
+their cumulative log probability. It can use all 15 draft rows for one
+confident continuation or verify alternatives at several depths. The
+target checks each token and commits only the accepted path. Batches,
+tool calls and longer contexts use linear drafts.
 
 Set `"answer_tree": false` on a chat request to compare linear decoding
 with the same answer budget. Greedy wording can differ across the two
 attention layouts. Non-streaming chat replies include `timings.budget`
 when the switch occurs, with the window and token counts before the switch,
-transition time, header length and number of tree windows.
+transition time, header length and number of tree windows after the switch.
 
 On an idle server started as above, run `python3 tests/answer_budget.py` to
-check short and long contexts. The separate CUDA test checks attention
-masks, candidate ranks, acceptance and cache updates without loading weights.
+check short and long contexts. The separate CUDA test checks embeddings,
+attention masks, branch selection, acceptance and cache updates without
+loading weights.
 
 ```bash
 nvcc -O3 -std=c++20 -arch=sm_120a --use_fast_math --expt-relaxed-constexpr \

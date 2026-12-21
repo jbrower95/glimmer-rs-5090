@@ -1,6 +1,8 @@
 #include "common.cuh"
 
-// 1. Token embedding lookup from NVFP4_PLANES + weightless RMSNorm (eps = 1e-5) -> BF16 [M, H]
+// The target normalizes each embedding. DFlash2 uses the raw embedding
+// as the residual stream and applies its own learned attention norm.
+template<bool Normalize>
 __global__ void embed_lookup_rmsnorm_kernel(
     const int32_t* __restrict__ token_ids,
     const uint8_t* __restrict__ emb_codes,
@@ -35,12 +37,18 @@ __global__ void embed_lookup_rmsnorm_kernel(
             float2 v = e2m1x2_to_f32x2(gp[b]);
             float a = v.x * sc;
             float c = v.y * sc;
-            row_buf[g * 16 + b * 2] = a;
-            row_buf[g * 16 + b * 2 + 1] = c;
-            sq = fmaf(a, a, sq);
-            sq = fmaf(c, c, sq);
+            if constexpr (Normalize) {
+                row_buf[g * 16 + b * 2] = a;
+                row_buf[g * 16 + b * 2 + 1] = c;
+                sq = fmaf(a, a, sq);
+                sq = fmaf(c, c, sq);
+            } else {
+                auto* dst = reinterpret_cast<__nv_bfloat162*>(out + (size_t)m * H);
+                dst[g * 8 + b] = __floats2bfloat162_rn(a, c);
+            }
         }
     }
+    if constexpr (!Normalize) return;
     float total_sq = block_reduce_sum(sq, red_buf);
     __shared__ float inv_rms;
     if (threadIdx.x == 0) {
@@ -686,12 +694,24 @@ int glimmer_embed_lookup_rmsnorm(
     void* out_bf16, int M, int H, float emb_scale, float eps, cudaStream_t stream
 ) {
     size_t smem = (size_t)(H + 32) * sizeof(float);
-    embed_lookup_rmsnorm_kernel<<<M, 256, smem, stream>>>(
+    embed_lookup_rmsnorm_kernel<true><<<M, 256, smem, stream>>>(
         token_ids,
         reinterpret_cast<const uint8_t*>(emb_codes),
         reinterpret_cast<const uint8_t*>(emb_scales),
         reinterpret_cast<__nv_bfloat16*>(out_bf16),
         M, H, emb_scale, eps
+    );
+    return 0;
+}
+
+int glimmer_draft_embed(
+    const int32_t* token_ids, const void* emb_codes, const void* emb_scales,
+    void* out_bf16, int M, int H, float emb_scale, cudaStream_t stream
+) {
+    embed_lookup_rmsnorm_kernel<false><<<M, 256, 0, stream>>>(
+        token_ids, static_cast<const uint8_t*>(emb_codes),
+        static_cast<const uint8_t*>(emb_scales), static_cast<__nv_bfloat16*>(out_bf16),
+        M, H, emb_scale, 0.0f
     );
     return 0;
 }

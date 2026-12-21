@@ -681,7 +681,7 @@ __global__ void dflash_topk16_kernel(
 
 // 6. 16-Warp Parallel DFlash2 Low-Rank Predecessor-Conditioned Candidate Selector!
 //    Grid: (B), Threads: 512 (16 warps = ALL 16 candidates evaluated simultaneously! 32 lanes * 8 dims = 256!)
-//    Slashes __syncthreads() from 240 -> 30 and vectorizes pred/succ/h_proj loads with uint4!
+//    Vectorized loads for the rank-256 predecessor and successor codebooks.
 template<bool Tree>
 __global__ void dflash_candidate_select_kernel(
     const int32_t* __restrict__ anchor_tokens,
@@ -691,7 +691,7 @@ __global__ void dflash_candidate_select_kernel(
     const __nv_bfloat16* __restrict__ pred_cb,
     const __nv_bfloat16* __restrict__ succ_cb,
     int32_t* __restrict__ out_draft,
-    int B
+    int32_t* positions, int32_t* lengths, int B
 ) {
     const int b = blockIdx.x;
     if (b >= B) return;
@@ -701,16 +701,31 @@ __global__ void dflash_candidate_select_kernel(
     int prev_tok = anchor_tokens[b];
     if (threadIdx.x == 0) out_draft[b * 16 + 0] = prev_tok;
 
-    __shared__ float s_scores[16];
-    __shared__ int s_cids[16];
-    __shared__ int selected[16];
-    if (threadIdx.x == 0) selected[0] = prev_tok;
+    __shared__ float scores[16];
+    __shared__ int selected[16], masks[16];
+    __shared__ float prefix;
+    // One warp owns the outstanding children of each parent. Lane j
+    // retains child j until selected, so no heap or host sync is needed.
+    __shared__ float best[16];
+    __shared__ int child[16];
+    float pending = -INFINITY;
+    const int start = Tree ? positions[0] : 0;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        selected[0] = prev_tok;
+        prefix = 0.0f;
+        masks[0] = 1;
+        if (Tree) {
+            positions[0] = answer_tree::encode(start, start);
+            lengths[1] = 1;
+        }
+    }
     __syncthreads();
 
     for (int pos = 1; pos < 16; ++pos) {
-        const int depth = Tree ? answer_tree::depth(pos) : pos;
+        const int depth = Tree ? __popc(masks[pos - 1]) : pos;
         const size_t row = (size_t)b * 16 + depth;
-        if (Tree) prev_tok = selected[answer_tree::parent(pos)];
+        prev_tok = selected[pos - 1];
         const int cid = cand_ids[row * 16 + k];
 
         const uint4 hp4 = __ldg(&reinterpret_cast<const uint4*>(h_proj + row * 256)[lane]);
@@ -730,43 +745,62 @@ __global__ void dflash_candidate_select_kernel(
             dot = fmaf(fh.y * fp.y, fs.y, dot);
         }
         dot = warp_reduce_sum(dot);
-        if (lane == 0) {
-            s_scores[k] = cand_scores[row * 16 + k] + dot;
-            s_cids[k] = cid;
+        if (lane == 0) scores[k] = cand_scores[row * 16 + k] + dot;
+        __syncthreads();
+
+        // Normalize the new siblings before comparing different depths.
+        // Scaling affects proposal order only. Target logits stay untouched.
+        if (k == pos - 1 && lane < 16) {
+            float score = scores[lane];
+            if (Tree) {
+                score *= 0.45f;
+                float peak = score;
+#pragma unroll
+                for (int off = 8; off; off >>= 1)
+                    peak = fmaxf(peak, __shfl_xor_sync(0xffffu, peak, off));
+                float sum = __expf(score - peak);
+#pragma unroll
+                for (int off = 8; off; off >>= 1)
+                    sum += __shfl_xor_sync(0xffffu, sum, off);
+                score = prefix + (score - peak) - __logf(sum);
+            }
+            pending = score;
+        }
+        if (lane < 16) {
+            int idx = lane;
+            float val = pending;
+#pragma unroll
+            for (int off = 8; off; off >>= 1) {
+                float other = __shfl_down_sync(0xffffu, val, off);
+                int j = __shfl_down_sync(0xffffu, idx, off);
+                if (other > val || (other == val && j < idx)) { val = other; idx = j; }
+            }
+            if (!lane) { best[k] = val; child[k] = idx; }
         }
         __syncthreads();
 
-        if (k == 0 && lane < 16) {
-            float bv = s_scores[lane];
-            int bi = s_cids[lane];
-            // Alternative children use the same conditioned scores, ordered
-            // by decreasing score then shortlist index, just like the spine.
-            if (Tree && answer_tree::rank(pos) != 0) {
-                int rank = 0;
-#pragma unroll
-                for (int j = 0; j < 16; ++j)
-                    rank += s_scores[j] > bv || (s_scores[j] == bv && j < lane);
-                if (rank == answer_tree::rank(pos)) {
-                    selected[pos] = bi;
-                    out_draft[b * 16 + pos] = bi;
-                }
-            } else {
-                int bk = lane;
-#pragma unroll
-                for (int off = 8; off > 0; off >>= 1) {
-                    float ov = __shfl_down_sync(0x0000FFFFu, bv, off);
-                    int oi = __shfl_down_sync(0x0000FFFFu, bi, off);
-                    int ok = __shfl_down_sync(0x0000FFFFu, bk, off);
-                    if (ov > bv || (ov == bv && ok < bk)) { bv = ov; bi = oi; bk = ok; }
-                }
-                if (lane == 0) {
-                    selected[pos] = bi;
-                    out_draft[b * 16 + pos] = bi;
-                }
+        if (threadIdx.x == 0) {
+            int parent = pos - 1;
+            if (Tree) {
+                for (int i = 0; i < pos - 1; ++i)
+                    if (best[i] > best[parent]) parent = i;
+                prefix = best[parent];
+                int path = masks[parent] | (1 << pos);
+                masks[pos] = path;
+                lengths[1 + pos] = path;
+                positions[pos] = answer_tree::encode(start + pos, start + __popc(path) - 1);
             }
+            const int d = Tree ? __popc(masks[parent]) : pos;
+            selected[pos] = cand_ids[(b * 16 + d) * 16 + child[parent]];
+            out_draft[b * 16 + pos] = selected[pos];
         }
         __syncthreads();
-        if (!Tree) prev_tok = selected[pos];
+        if (Tree) {
+            if (k < pos && masks[pos] == (masks[k] | (1 << pos)) && child[k] == lane)
+                pending = -INFINITY;
+        } else {
+            pending = -INFINITY;
+        }
     }
 }
 
@@ -794,7 +828,7 @@ __global__ void dflash_mega_prep_kernel(
     block_tokens[row] = (t == 0) ? anchors_b[b] : DFLASH_MASK_TOKEN;
     block_pos[row] = ctx_len + t;
     eng_seq_ids[row] = seq;
-    eng_positions[row] = tree ? ~(ctx_len + t) : ctx_len + t;
+    eng_positions[row] = ctx_len + t;
     if (t == 0) {
         eng_batch_seq_ids[b] = seq;
         eng_batch_q_offs[b] = b * 16;
@@ -844,7 +878,7 @@ __global__ void dflash_mega_accept_kernel(
 // The final prediction is the next anchor, as in linear speculation.
 __global__ void answer_tree_accept(
     const int32_t* draft, const int32_t* preds, int32_t* anchor,
-    int32_t* context, int32_t* positions, int32_t* count, int32_t* tokens
+    int32_t* context, int32_t* positions, int32_t* count, int32_t* tokens, const int32_t* masks
 ) {
     const int start = *context;
     int node = 0, n = 0;
@@ -856,7 +890,7 @@ __global__ void answer_tree_accept(
         int child = -1;
 #pragma unroll
         for (int r = 1; r < 16; ++r) {
-            if (answer_tree::parent(r) == node && draft[r] == next) child = r;
+            if (r > node && masks[r] == (masks[node] | (1 << r)) && draft[r] == next) child = r;
         }
         if (child < 0) break;
         node = child;
@@ -866,9 +900,8 @@ __global__ void answer_tree_accept(
     *count = n;
 }
 
-// Promote verified side branches into contiguous INT8 KV cells. Source
-// rows are beyond the spine, so reads and writes never overlap. The tap
-// ingest kernel consumes the same logical positions and skips other rows.
+// Accepted paths may be noncontiguous. One block per layer gathers all
+// selected cells before writing any of them back, including INT8 scales.
 struct KvPlanes {
     uint4 *k, *v;
     uint64_t *ks, *vs;
@@ -878,17 +911,25 @@ static_assert(sizeof(KvPlanes) == 5 * sizeof(size_t));
 __global__ void answer_tree_promote(
     const KvPlanes* layers, const int32_t* seq, const int32_t* positions
 ) {
-    const int row = blockIdx.y + answer_tree::spine + 1;
-    if (positions[row] < 0) return;
+    const int row = threadIdx.x / 32;
+    const int start = positions[0];
+    const bool move = positions[row] >= 0 && positions[row] != start + row;
     const KvPlanes kv = layers[blockIdx.x];
-    const size_t dst = size_t(*seq) * kv.cap + positions[row];
-    const size_t src = dst + row - answer_tree::depth(row);
-    const int lane = threadIdx.x;
+    const size_t base = size_t(*seq) * kv.cap;
+    const int lane = threadIdx.x % 32;
     uint4* plane = lane < 16 ? kv.k : kv.v;
-    plane[dst * 16 + lane % 16] = plane[src * 16 + lane % 16];
-    if (lane == 0) {
-        kv.ks[dst] = kv.ks[src];
-        kv.vs[dst] = kv.vs[src];
+    uint4 data;
+    uint64_t ks, vs;
+    if (move) {
+        const size_t src = base + start + row;
+        data = plane[src * 16 + lane % 16];
+        if (!lane) { ks = kv.ks[src]; vs = kv.vs[src]; }
+    }
+    __syncthreads();
+    if (move) {
+        const size_t dst = base + positions[row];
+        plane[dst * 16 + lane % 16] = data;
+        if (!lane) { kv.ks[dst] = ks; kv.vs[dst] = vs; }
     }
 }
 
@@ -1027,7 +1068,7 @@ int glimmer_dflash_topk16(
 int glimmer_dflash_candidate_select(
     const int32_t* anchor_tokens, const int32_t* cand_ids, const float* cand_scores,
     const void* h_proj, const void* pred_cb, const void* succ_cb,
-    int32_t* out_draft, int B, int tree, cudaStream_t stream
+    int32_t* out_draft, int B, int tree, int32_t* positions, int32_t* lengths, cudaStream_t stream
 ) {
     auto select = tree ? dflash_candidate_select_kernel<true> : dflash_candidate_select_kernel<false>;
     select<<<B, 512, 0, stream>>>(
@@ -1035,7 +1076,7 @@ int glimmer_dflash_candidate_select(
         reinterpret_cast<const __nv_bfloat16*>(h_proj),
         reinterpret_cast<const __nv_bfloat16*>(pred_cb),
         reinterpret_cast<const __nv_bfloat16*>(succ_cb),
-        out_draft, B
+        out_draft, positions, lengths, B
     );
     return 0;
 }
@@ -1059,12 +1100,12 @@ int glimmer_dflash_mega_accept(
     const int32_t* draft_tokens, const int32_t* target_preds,
     int32_t* anchors_b, int32_t* ctx_lens_b, int32_t* eng_positions,
     int32_t* commit_counts, int32_t* commit_tokens,
-    int B, const KvPlanes* layers, int n_layers, const int32_t* seq, cudaStream_t stream
+    int B, const KvPlanes* layers, int n_layers, const int32_t* seq, const int32_t* lengths, cudaStream_t stream
 ) {
     if (layers) {
         answer_tree_accept<<<1, 1, 0, stream>>>(draft_tokens, target_preds, anchors_b,
-            ctx_lens_b, eng_positions, commit_counts, commit_tokens);
-        answer_tree_promote<<<dim3(n_layers, 15 - answer_tree::spine), 32, 0, stream>>>(
+            ctx_lens_b, eng_positions, commit_counts, commit_tokens, lengths + 1);
+        answer_tree_promote<<<n_layers, 512, 0, stream>>>(
             layers, seq, eng_positions);
         return 0;
     }

@@ -70,8 +70,8 @@ __global__ void qgkv_prep_and_kv_write_kernel(
 
     const __nv_bfloat16* row = qgkv + (size_t)m * GLIMMER_QGKV_DIM;
     // Tree rows write to separate physical cells while sharing RoPE depths.
-    const int cell = positions[m] < 0 ? ~positions[m] : positions[m];
-    const int pos = positions[m] < 0 ? cell - (m & 15) + answer_tree::depth(m & 15) : cell;
+    const int cell = answer_tree::cell(positions[m]);
+    const int pos = answer_tree::logical(positions[m]);
 
     __shared__ float s_vec[128];
     __shared__ float red[4];
@@ -604,8 +604,8 @@ __global__ void __launch_bounds__(256, 2) gqa_flash_decode_q16_wmma_kernel(
     const int q_off = q_offsets[b];
     const bool tree = q_lens[b] == answer_tree::tagged_length;
     const int n_r = tree ? answer_tree::rows : q_lens[b];
-    const unsigned path1 = tree ? answer_tree::path(r1) : 0xffffu;
-    const unsigned path0 = tree ? answer_tree::path(r0) : 0xffffu;
+    const unsigned path1 = tree ? q_lens[1 + r1] : 0xffffu;
+    const unsigned path0 = tree ? q_lens[1 + r0] : 0xffffu;
     const int pos0 = q_pos0[b];
 
     const int max_k = pos0 + n_r;

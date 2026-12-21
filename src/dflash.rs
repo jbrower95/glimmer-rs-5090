@@ -592,19 +592,34 @@ impl DFlashDrafter {
     fn draft_blocks_body_into(&self, eng: &GlimmerEngine, b: usize, use_w4a4: bool, out_draft_ptr: *mut i32, tree: bool) {
         let m = b * DFLASH_BLOCK;
 
-        // 1. Embed block tokens via target's embedding + weightless RMSNorm
+        // Use the raw trained embeddings for adaptive proposals. Leave
+        // the linear path unchanged: its window boundaries determine where
+        // the server switches from reasoning to a constrained reply.
         unsafe {
-            glimmer_embed_lookup_rmsnorm(
-                self.d_block_tokens.ptr as *const i32,
-                eng.token_embd.codes_ptr(),
-                eng.token_embd.scales_ptr(),
-                self.d_h.ptr,
-                m as i32,
-                HIDDEN as i32,
-                eng.token_embd.scale,
-                RMS_EPS,
-                eng.stream,
-            );
+            if tree {
+                glimmer_draft_embed(
+                    self.d_block_tokens.ptr.cast(),
+                    eng.token_embd.codes_ptr(),
+                    eng.token_embd.scales_ptr(),
+                    self.d_h.ptr,
+                    m as i32,
+                    HIDDEN as i32,
+                    eng.token_embd.scale,
+                    eng.stream,
+                );
+            } else {
+                glimmer_embed_lookup_rmsnorm(
+                    self.d_block_tokens.ptr.cast(),
+                    eng.token_embd.codes_ptr(),
+                    eng.token_embd.scales_ptr(),
+                    self.d_h.ptr,
+                    m as i32,
+                    HIDDEN as i32,
+                    eng.token_embd.scale,
+                    RMS_EPS,
+                    eng.stream,
+                );
+            }
         }
 
         // 2. Run 5 DFlash2 layers
@@ -896,6 +911,8 @@ impl DFlashDrafter {
                 out_draft_ptr,
                 b as i32,
                 tree as i32,
+                eng.d_positions.ptr.cast(),
+                eng.d_batch_q_lens.ptr.cast(),
                 eng.stream,
             );
         }
@@ -1072,6 +1089,7 @@ impl DFlashDrafter {
                     if tree { this.tree_kv.as_ref().unwrap().ptr } else { std::ptr::null() },
                     eng.kv_layers.len() as i32,
                     this.d_block_seq_ids.ptr as *const i32,
+                    eng.d_batch_q_lens.ptr.cast(),
                     eng.stream,
                 );
             }
@@ -1167,7 +1185,7 @@ impl DFlashDrafter {
         });
         let t_sel = meas(&|| unsafe {
             glimmer_bf16_gemm(m as i32, DFLASH_SEL_RANK as i32, HIDDEN as i32, self.sel_hidden.ptr, self.d_norm.ptr, self.d_h_proj.ptr, 1.0, 0.0, eng.stream);
-            glimmer_dflash_candidate_select(self.d_anchors.ptr as *const i32, self.d_cand_ids.ptr as *const i32, self.d_cand_scores.ptr as *const f32, self.d_h_proj.ptr, self.sel_pred.ptr, self.sel_succ.ptr, self.d_out_draft.ptr as *mut i32, b as i32, 0, eng.stream);
+            glimmer_dflash_candidate_select(self.d_anchors.ptr as *const i32, self.d_cand_ids.ptr as *const i32, self.d_cand_scores.ptr as *const f32, self.d_h_proj.ptr, self.sel_pred.ptr, self.sel_succ.ptr, self.d_out_draft.ptr as *mut i32, b as i32, 0, eng.d_positions.ptr.cast(), eng.d_batch_q_lens.ptr.cast(), eng.stream);
         });
         println!(
             "\n=== DFLASH DRAFT X-RAY (B=1, ctx={}) ===\n  conv(x10): {:.3}ms (tot {:.2}ms)\n  attn(x5) : {:.3}ms (tot {:.2}ms)\n  lm_head  : {:.3}ms\n  topk16   : {:.3}ms\n  selector : {:.3}ms",

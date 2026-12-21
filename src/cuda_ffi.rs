@@ -141,6 +141,17 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
 
+    pub fn glimmer_draft_embed(
+        token_ids: *const i32,
+        emb_codes: *const c_void,
+        emb_scales: *const c_void,
+        out_bf16: *mut c_void,
+        m: i32,
+        h: i32,
+        emb_scale: f32,
+        stream: CudaStream,
+    ) -> i32;
+
     pub fn glimmer_rmsnorm_bf16(
         x: *const c_void,
         w: *const c_void,
@@ -482,6 +493,7 @@ unsafe extern "C" {
         layers: *const c_void,
         n_layers: i32,
         seq: *const i32,
+        lengths: *const i32,
         stream: CudaStream,
     ) -> i32;
 
@@ -495,6 +507,8 @@ unsafe extern "C" {
         out_draft: *mut i32,
         b: i32,
         tree: i32,
+        positions: *mut i32,
+        lengths: *mut i32,
         stream: CudaStream,
     ) -> i32;
 }

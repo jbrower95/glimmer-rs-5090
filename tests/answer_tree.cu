@@ -1,6 +1,7 @@
 // Run independently of the model. See README for the nvcc invocation.
 #include "../cuda/attention.cu"
 #include "../cuda/dflash2.cu"
+#include "../cuda/quant_norm.cu"
 #include <cassert>
 #include <cstring>
 
@@ -13,6 +14,24 @@ T* buffer(size_t n) {
 }
 
 int main() {
+    // E2M1 1s with E4M3 scale 1 and tensor scale 1/4. Only the main
+    // model should normalize this row to unit RMS.
+    auto codes = buffer<uint8_t>(GLIMMER_HIDDEN / 2);
+    auto scales = buffer<uint8_t>(128 * GLIMMER_HIDDEN / 16);
+    auto token = buffer<int>(1);
+    auto raw = buffer<__nv_bfloat16>(GLIMMER_HIDDEN);
+    auto normalized = buffer<__nv_bfloat16>(GLIMMER_HIDDEN);
+    std::memset(codes, 0x22, GLIMMER_HIDDEN / 2);
+    std::memset(scales, 0x38, 128 * GLIMMER_HIDDEN / 16);
+    glimmer_draft_embed(token, codes, scales, raw, 1, GLIMMER_HIDDEN, .25f, nullptr);
+    glimmer_embed_lookup_rmsnorm(token, codes, scales, normalized, 1, GLIMMER_HIDDEN,
+                               .25f, GLIMMER_RMS_EPS, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    for (int i = 0; i < GLIMMER_HIDDEN; ++i) {
+        assert(__bfloat162float(raw[i]) == .25f);
+        assert(__bfloat162float(normalized[i]) == 1.f);
+    }
+
     constexpr int cap = 2048, slots = 2, rows = 16;
     auto k = buffer<int8_t>(slots * cap * 256);
     auto v = buffer<int8_t>(slots * cap * 256);
@@ -23,7 +42,15 @@ int main() {
     auto tmp = buffer<float>(rows * 4096 * 4);
     auto m = buffer<float>(rows * 32 * 4);
     auto l = buffer<float>(rows * 32 * 4);
-    auto seq = buffer<int>(1), offset = buffer<int>(1), length = buffer<int>(1);
+    auto seq = buffer<int>(1), offset = buffer<int>(1), length = buffer<int>(1 + rows);
+    // An irregular path with overlapping move destinations (e.g. 2 -> 1, 3 -> 2).
+    constexpr int parent[] = {-1,0,0,2,3,1,4,6,7,8,2,5,6,3,0,10};
+    int depth[rows] = {}, path[rows] = {1};
+    for (int i = 1; i < rows; ++i) {
+        path[i] = path[parent[i]] | (1 << i);
+        depth[i] = depth[parent[i]] + 1;
+    }
+    std::memcpy(length + 1, path, sizeof path);
     auto pos = buffer<int>(1);
     *seq = 1;
     for (int i = 0; i < slots * cap * 4; ++i) ks[i] = vs[i] = __float2half(1);
@@ -43,9 +70,9 @@ int main() {
                 assert(err == 0);
                 CUDA_CHECK(cudaDeviceSynchronize());
                 for (int i = 0; i < rows; ++i) {
-                    const int n = start + 1 + (tree ? answer_tree::depth(i) : i);
+                    const int n = start + 1 + (tree ? depth[i] : i);
                     for (int j = 0; j < rows; ++j) {
-                        bool visible = tree ? (answer_tree::path(i) & (1u << j)) : j <= i;
+                        bool visible = tree ? (path[i] & (1u << j)) : j <= i;
                         float actual = __bfloat162float(out[i * 4096 + j]);
                         assert(fabsf(actual * n - (visible ? 1.f : 0.f)) < .01f);
                     }
@@ -63,11 +90,40 @@ int main() {
     auto proposals = buffer<int>(rows);
     auto first = buffer<int>(1);
     for (int i = 0; i < rows * 16; ++i) ids[i] = i;
+    auto cells = buffer<int>(rows);
+    for (bool confident : {false, true}) {
+        cells[0] = 199;
+        for (int i = 0; i < rows; ++i) scores[i * 16] = confident ? 80.0f : 0.0f;
+        glimmer_dflash_candidate_select(first, ids, scores, projection, codebook,
+                                        codebook, proposals, 1, 1, cells, length, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        for (int i = 1; i < rows; ++i) {
+            assert(proposals[i] == (confident ? 16 * i : 16 + i - 1));
+            assert(length[1 + i] == (confident ? (2 << i) - 1 : 1 + (1 << i)));
+            assert(cells[i] == answer_tree::encode(199 + i, confident ? 199 + i : 200));
+        }
+    }
+    // A close runner-up at depth 1 must stay available even after the
+    // winning branch grows. Equal scores at depth 3 make it more likely
+    // to start the runner-up than to keep following the first branch.
+    cells[0] = 23;
+    for (int j = 0; j < rows * 16; ++j) scores[j] = -80.0f;
+    scores[16 + 3] = 2.0f;
+    scores[16 + 6] = 1.0f;
+    scores[32 + 2] = 5.0f;
     glimmer_dflash_candidate_select(first, ids, scores, projection, codebook,
-                                    codebook, proposals, 1, 1, nullptr);
+                                    codebook, proposals, 1, 1, cells, length, nullptr);
     CUDA_CHECK(cudaDeviceSynchronize());
-    for (int i = 1; i < rows; ++i)
-        assert(proposals[i] == 16 * answer_tree::depth(i) + answer_tree::rank(i));
+    assert(proposals[1] == 19 && proposals[2] == 34 && proposals[3] == 22);
+    assert(length[2] == 3 && length[3] == 7 && length[4] == 9);
+    assert(cells[3] == answer_tree::encode(26, 24));
+    // Linear selection always follows the top candidate at the next depth.
+    glimmer_dflash_candidate_select(first, ids, scores, projection, codebook,
+                                    codebook, proposals, 1, 0, nullptr, nullptr, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    assert(proposals[1] == 19 && proposals[2] == 34 && proposals[3] == 48);
+
+    std::memcpy(length + 1, path, sizeof path);
 
     // Force every possible accepted path. Check bonus token, logical tap
     // positions and all four promoted KV planes at a nonzero slot offset.
@@ -87,19 +143,19 @@ int main() {
             layers->ks[cell] = 80 + i;
             layers->vs[cell] = 120 + i;
         }
-        for (int i = leaf; i; i = answer_tree::parent(i))
-            target[answer_tree::parent(i)] = i;
+        for (int i = leaf; i; i = parent[i])
+            target[parent[i]] = i;
         glimmer_dflash_mega_accept(draft, target, anchor, pos, taps, count, tokens,
-                                   1, layers, 1, seq, nullptr);
+                                   1, layers, 1, seq, length, nullptr);
         CUDA_CHECK(cudaDeviceSynchronize());
         assert(*anchor == 100 && tokens[*count - 1] == 100);
-        assert(*count == answer_tree::depth(leaf) + 1 && *pos == 199 + *count);
+        assert(*count == depth[leaf] + 1 && *pos == 199 + *count);
         for (int i = 0; i < rows; ++i) {
-            if (!(answer_tree::path(leaf) & (1u << i))) {
+            if (!(path[leaf] & (1u << i))) {
                 assert(taps[i] == -1);
                 continue;
             }
-            const int d = answer_tree::depth(i);
+            const int d = depth[i];
             assert(taps[i] == 199 + d);
             if (d) assert(tokens[d - 1] == i);
             const int cell = cap + taps[i];
