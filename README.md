@@ -1,0 +1,121 @@
+# `glimmer-rs-5090`
+
+A from-scratch **Rust + Blackwell `sm_120a` CUDA** inference engine custom-tailored for **Meta's Muse-Glimmer-1.5-30B-NVFP4** (with built-in **DFlash2** 16-token block-diffusion speculative decoding) on a single **NVIDIA RTX 5090** (32 GiB GDDR7, Blackwell `sm_120a`).
+
+Built to push the RTX 5090 to its physical silicon limits across single-stream latency, 1M-token context length, and extreme multi-agent parallelism.
+
+---
+
+## Key Highlights
+
+- **Custom Blackwell `sm_120a` NVFP4 Tensor Core GEMM (`cuda/nvfp4_m16_tc.cu`)**:
+  - Hand-assembled native `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64` with 3-stage `cp.async.cg`, XOR shared-memory swizzling, Split-K + Blackwell Programmatic Dependent Launch (PDL), and `0` register spills.
+  - Beats **NVIDIA `cuBLASLt 13.2` by 2.09×–4.62×** at `M ≤ 16` with `0.00000` max error, hitting **100.3% of empirical GDDR7 read bandwidth** on `ffn_gate_up`.
+- **Zero-Sync Single-Mega-Graph DFlash2 Loop (`src/dflash.rs`, `cuda/dflash2.cu`)**:
+  - Runs `prep → DFlash2 5-layer draft → 52-layer target verify → GPU prefix accept → tap ingest` inside **one single CUDA Graph launch** (`15.00 ms/win`) with GPU-resident state, pinned host D2H buffers, zero draft/verify syncs, and zero H2D token roundtrips.
+- **Native PTX 9.2 FP4→BF16 & Deep Kernel Fusion (`cuda/nvfp4_gemv.cu`, `cuda/quant_norm.cu`, `cuda/attention.cu`)**:
+  - `cvt.rn.bf16x2.e2m1x2` + `BFMA2` GEMV (`85.3 tok/s` raw `M=1` short ctx, `80.5 tok/s` @ 2K — **91.5% of empirical GDDR7 roofline**).
+  - Single-pass 13 KB shared-memory `residual_postnorm_to_nvfp4` with inline tap writes, fused split-KV `gqa_merge_gate_to_nvfp4`, stacked DFlash QKV/KV projections, native PTX `mma.sync.m16n8k16` drafter attention (`2.2×`), and 16-warp parallel `CandidateSelector` (`5.8×`).
+- **Full 1,048,576 (1M) Context on a Single RTX 5090 (`src/engine.rs`)**:
+  - Hybrid INT8 KV cache exploiting Glimmer's 3:1 sliding/global architecture (39 sliding ring layers + 13 global INT8 KV layers) fits **1M tokens in 7.39 GB VRAM** (`5.46 GB` still free alongside the 15.9 GB weights and DFlash2 drafter).
+- **Host DDR5 RAM Prefix Cache over Pinned PCIe DMA (`src/ram_cache.rs`)**:
+  - Snapshots & restores a full **262K-token KV state in `76.5 ms`** (`24.6 GB/s` = `3.43M eff tok/s`, **633× faster than recomputing prefill**).
+- **Extreme Multi-Agent Parallelism**:
+  - Up to **32 concurrent Batched DFlash2 agents** (`M=512`, **`4,895.0 tok/s`**) and **256 concurrent Raw W4A4 agents** (**`5,498.5 tok/s`**) on one RTX 5090.
+
+---
+
+## Benchmarks vs. Basalt (RTX 5090, `Muse-Glimmer-1.5-30B-NVFP4.basalt`)
+
+### Head-to-Head Summary
+
+| Benchmark Scenario | Basalt | `glimmer-rs` | Speedup |
+|---|---:|---:|---:|
+| **Single-Stream Rust Coding (`code_lru`, 512 tok)** | `295.5 tok/s` | **`569.0 tok/s`** (`15.00 ms/win`) | **1.93×** |
+| **Single-Stream JSON (peak)** | `817.0 tok/s` | **`923.9 tok/s`** *(512-tok: `772.2`)* | **1.13×** |
+| **Long-Context Decode @ 65K ctx** | `175.6 tok/s` | **`374.5 tok/s`** | **2.13×** |
+| **Long-Context Decode @ 131K ctx** | `141.6 tok/s` | **`360.1 tok/s`** | **2.54×** |
+| **Long-Context Decode @ 262K ctx** | `122.6 tok/s` | **`315.0 tok/s`** | **2.57×** |
+| **Prefill (2K → 262K ctx)** | `17,248 → 4,918 tok/s` | **`17,730 → 5,414 tok/s`** | **1.03×–1.10×** |
+| **4 Concurrent Agents @ 1K ctx** (Batched DFlash2) | `519.3 tok/s` | **`1,429.2 tok/s`** (`357 tok/s/agent`) | **2.75×** |
+| **8 Concurrent Agents @ 1K ctx** (Batched DFlash2) | `661.5 tok/s` | **`2,301.8 tok/s`** (`288 tok/s/agent`) | **3.48×** |
+| **16 Concurrent Agents @ 1K ctx** (Batched DFlash2) | `1,240.7 tok/s` | **`4,497.4 tok/s`** (`281 tok/s/agent`) | **3.62×** |
+| **32 Concurrent Agents @ 1K ctx** (Batched DFlash2) | `675.7 tok/s` | **`4,895.0 tok/s`** (`153 tok/s/agent`) | **7.24×** |
+| **16 Concurrent Agents @ 16K ctx** (Batched DFlash2) | `185.0 tok/s` | **`2,974.8 tok/s`** (`186 tok/s/agent`) | **16.08×** |
+| **256 Concurrent Agents @ 1K ctx** (Raw W4A4) | — | **`5,498.5 tok/s`** (`21.5 tok/s/agent`) | **Peak record** |
+| **1,048,576 (1M) Context Verify** | — | **`29.82 ms` verify** (`~180–260 tok/s`) | Full 1M INT8 KV |
+
+### Custom `nvfp4_m16_tc.cu` vs. NVIDIA `cuBLASLt 13.2` (`M = 16`)
+
+| Projection | Shape (`N × K`) | `cuBLASLt 13.2` | `nvfp4_m16_tc` | Speedup | Max Error |
+|---|---|---:|---:|---:|---:|
+| `attn_qgkv` | `8704 × 6656` | `25.89 µs` | **`11.02 µs`** | **2.35×** | `0.00000` |
+| `attn_o` | `6656 × 4096` | `18.47 µs` | **`7.99 µs`** | **2.31×** | `0.00000` |
+| `ffn_down` | `6656 × 19968` | `41.94 µs` | **`20.07 µs`** | **2.09×** | `0.00000` |
+| `ffn_gate_up` | `39936 × 6656` | `110.57 µs` | **`105.52 µs`** | **1.05×** (`100.3%` BW) | `0.00000` |
+| `dflash_fc` | `6656 × 6656` | `20.35 µs` | **`8.79 µs`** | **2.32×** | `0.00000` |
+| `dflash_kv` | `1024 × 6656` | `18.46 µs` | **`3.99 µs`** | **4.62×** | `0.00000` |
+
+---
+
+## Architecture
+
+```text
+glimmer-rs/
+├── build.rs                # Compiles Blackwell sm_120a CUDA kernels via nvcc (PTX 9.2)
+├── src/
+│   ├── main.rs             # CLI & benchmark suites (hw-bench, verify, bench-exp, bench-all)
+│   ├── basalt_loader.rs    # Zero-copy mmap loader for .basalt NVFP4 checkpoints
+│   ├── tokenizer.rs        # Native Rust BPE tokenizer loaded from checkpoint metadata
+│   ├── cuda_ffi.rs         # Zero-overhead CUDA Runtime, Graph, and kernel FFI bindings
+│   ├── engine.rs           # 52-layer hybrid sliding/global engine, INT8 KV, CUDA Graphs
+│   ├── dflash.rs           # 5-layer DFlash2 drafter, Zero-Sync Mega-Graph, Batched DFlash2
+│   └── ram_cache.rs        # Pinned host DDR5 RAM KV prefix cache over PCIe DMA
+└── cuda/
+    ├── common.cuh          # Blackwell PTX 9.2 helpers (cvt.rn.bf16x2.e2m1x2, warp ops)
+    ├── nvfp4_m16_tc.cu     # Custom sm_120a mma.sync.m16n8k64 NVFP4 Tensor Core GEMM + PDL
+    ├── nvfp4_cublas.cu     # L2-cold Split-K cuBLASLt NVFP4 & BF16 GEMM wrapper
+    ├── nvfp4_gemv.cu       # Bandwidth-optimal M=1 W4A16 NVFP4 GEMV
+    ├── quant_norm.cu       # Fused smem RMSNorm + Residual + Tap Write + NVFP4 quantizers
+    ├── attention.cu        # FlashAttention-2 prefill + Split-KV GQA decode + INT8 KV
+    ├── dflash2.cu          # PTX mma.sync drafter attn, grouped conv, TopK-16, selector, Mega-Graph
+    └── hw_bench.cu         # Empirical GDDR7 STREAM & Tensor Core roofline microbenchmark
+```
+
+---
+
+## Requirements & Building
+
+- **GPU**: NVIDIA RTX 5090 (Blackwell `sm_120a`, 32 GiB VRAM)
+- **CUDA Toolkit**: CUDA 13.2+ (`nvcc` supporting `-gencode=arch=compute_120a,code=sm_120a` and PTX ISA 9.2)
+- **Rust**: Rust 1.85+ (Edition 2024)
+- **Model**: `Muse-Glimmer-1.5-30B-NVFP4.basalt`
+
+```bash
+# Point CUDA_HOME to your CUDA 13.2+ toolkit if not at /usr/local/cuda
+export CUDA_HOME=/usr/local/cuda
+# Optional: extra shared library directory for libcudart/libcublasLt if installed separately
+# export CUDA_LIB_DIR=/path/to/cuda/libs
+
+cargo build --release
+```
+
+### Running Benchmarks & Verification
+
+```bash
+export GLIMMER_MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4.basalt
+
+# 1. Measure empirical GDDR7 & Tensor Core hardware roofline
+./target/release/glimmer-rs hw-bench
+
+# 2. Verify numerical greedy accuracy (W4A16 and FullW4A4)
+./target/release/glimmer-rs verify centered w4a16
+./target/release/glimmer-rs verify centered w4a4
+
+# 3. Quick single-stream + prefill KPI benchmark (+ optional X-ray profiler)
+./target/release/glimmer-rs bench-exp
+./target/release/glimmer-rs bench-exp xray
+
+# 4. Full benchmark suite (workloads, 512..262K sweep, 1M ctx, 1..32 DFlash2 & 1..256 Raw W4A4 agents)
+./target/release/glimmer-rs bench-all
+```

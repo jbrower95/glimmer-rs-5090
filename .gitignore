@@ -1,0 +1,7 @@
+/target
+*.basalt
+*.gguf
+*.safetensors
+*.bin
+*.log
+.DS_Store
