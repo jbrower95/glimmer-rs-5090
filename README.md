@@ -426,6 +426,14 @@ nvcc -O3 -std=c++20 -arch=sm_120a --use_fast_math --expt-relaxed-constexpr \
 nvcc -O3 -std=c++20 -arch=sm_120a --use_fast_math --expt-relaxed-constexpr \
   tests/nvfp4_rows.cu -o target/check-nvfp4-rows
 ./target/check-nvfp4-rows
+
+nvcc -O3 -std=c++20 -arch=sm_120a --use_fast_math --expt-relaxed-constexpr \
+  tests/attention_decode.cu -o target/check-attention
+./target/check-attention
+
+nvcc -O3 -std=c++20 -arch=sm_120a --use_fast_math --expt-relaxed-constexpr \
+  tests/projection_rows.cu cuda/nvfp4_m16_tc.cu -lcublasLt -o target/check-projections
+./target/check-projections
 ```
 
 Use this backend block in the Mesh configuration and keep clients pointed

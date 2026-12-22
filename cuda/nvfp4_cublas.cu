@@ -163,7 +163,7 @@ int glimmer_nvfp4_padded_m(int M) {
 }
 
 // W4A4 NVFP4 Tensor Core GEMM:
-// Y[M_pad, N] (BF16 row-major) = alpha * (X[M_pad, K] (NVFP4) @ W[N, K]^T (NVFP4)) + beta * Y
+// Y[M, N] (BF16 row-major, allocate M_pad rows) = alpha * (X[M_pad, K] (NVFP4) @ W[N, K]^T (NVFP4)) + beta * Y
 // where:
 //   W_codes: [N, K/2] uint8 E2M1, W_scales: swizzled 128x4 UE4M3 tiles (N * K/16 bytes)
 //   X_codes: [M_pad, K/2] uint8 E2M1, X_scales: swizzled 128x4 UE4M3 tiles (align128(M_pad) * K/16 bytes)
@@ -182,7 +182,13 @@ int glimmer_nvfp4_gemm(
             M, N, K, W_codes, W_scales, X_codes, X_scales, Y_bf16, alpha, beta, stream
         );
     }
-    const int M_eff = nvfp4_pad_m(M);
+    // Avoid writing unused BF16 rows in the widest projections. The
+    // SwiGLU packer pads independently and sampling reads only M rows.
+    // Keep the input packing and the 128-row scale layout unchanged.
+    const bool exact_rows = beta == 0.f && K == 6656 &&
+        ((N == 39936 && (M == 48 || M == 80)) ||
+         (N == 202112 && (M == 48 || M == 80 || M == 96 || M == 112)));
+    const int M_eff = exact_rows ? M : nvfp4_pad_m(M);
 
     cublasLtMatmulDesc_t desc;
     cublasLtMatrixLayout_t layA, layB, layC;
