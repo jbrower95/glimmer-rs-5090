@@ -13,6 +13,69 @@ pub struct ChatRenderer {
     template_src: String,
 }
 
+// The template drops call IDs. Restore call order as well as names so two
+// concurrent calls to the same tool remain distinguishable by position.
+fn align_results(calls: &[JsonValue], results: &mut [JsonValue]) -> Result<(), String> {
+    if results.is_empty() || calls.is_empty() {
+        return Ok(());
+    }
+    let mut ids = HashMap::new();
+    for (index, call) in calls.iter().enumerate() {
+        if let Some(id) = call["id"].as_str().filter(|s| !s.is_empty()) {
+            if ids.insert(id, index).is_some() {
+                return Err("duplicate tool call ID within one assistant turn".into());
+            }
+        }
+    }
+
+    // Reserve identified results first. For legacy results without IDs,
+    // match explicit names before assigning unnamed results in arrival order.
+    let mut pending = Vec::with_capacity(results.len());
+    for (index, result) in results.iter().enumerate() {
+        let id = match &result["tool_call_id"] {
+            JsonValue::Null => None,
+            JsonValue::String(s) => Some(s.as_str()).filter(|s| !s.is_empty()),
+            _ => return Err("tool_call_id must be a string".into()),
+        };
+        let name = result["name"].as_str().filter(|s| !s.is_empty());
+        pending.push((index, id, name));
+    }
+    pending.sort_by_key(|(_, id, name)| (id.is_none(), name.is_none()));
+
+    let mut order = vec![None; calls.len()];
+    for (index, id, name) in pending {
+        let slot = match (id, name) {
+            (Some(id), _) => *ids.get(id).ok_or("unknown tool_call_id in tool result")?,
+            (None, Some(name)) => calls
+                .iter()
+                .enumerate()
+                .position(|(i, c)| order[i].is_none() && c["function"]["name"] == name)
+                .ok_or("tool result name has no matching call")?,
+            (None, None) => order
+                .iter()
+                .position(Option::is_none)
+                .ok_or("more tool results than calls")?,
+        };
+        if order[slot].replace(index).is_some() {
+            return Err("duplicate result for tool_call_id".into());
+        }
+        if name.is_some_and(|n| calls[slot]["function"]["name"] != n) {
+            return Err("tool result name conflicts with tool_call_id".into());
+        }
+    }
+
+    let mut ordered = Vec::with_capacity(results.len());
+    for (call, index) in calls.iter().zip(order) {
+        if let Some(index) = index {
+            let mut result = results[index].take();
+            result["name"] = call["function"]["name"].clone();
+            ordered.push(result);
+        }
+    }
+    results.swap_with_slice(&mut ordered);
+    Ok(())
+}
+
 impl ChatRenderer {
     pub fn from_basalt(mf: &BasaltMmap) -> Result<Self, String> {
         let raw = mf
@@ -37,38 +100,14 @@ impl ChatRenderer {
         add_generation_prompt: bool,
         forced_opening: Option<&str>,
     ) -> Result<String, String> {
-        // Normalize messages just like MuseGlimmer._Renderer in basalt:
-        // - deserialize assistant tool_call arguments from JSON string -> JSON object
-        // - fill missing tool message names from preceding assistant tool_calls
         let mut norm_msgs: Vec<JsonValue> = Vec::with_capacity(messages.len());
-        let mut last_calls: Vec<JsonValue> = Vec::new();
-        let mut tool_idx = 0usize;
-
         for m in messages {
             let mut obj = match m.as_object() {
                 Some(o) => o.clone(),
                 None => continue,
             };
             let role = obj.get("role").and_then(|v| v.as_str()).unwrap_or("");
-            if role == "tool" {
-                let has_name = obj
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .map(|s| !s.is_empty())
-                    .unwrap_or(false);
-                if !has_name && tool_idx < last_calls.len() {
-                    if let Some(name) = last_calls[tool_idx]
-                        .get("function")
-                        .and_then(|f| f.get("name"))
-                        .and_then(|n| n.as_str())
-                    {
-                        obj.insert("name".into(), JsonValue::String(name.to_string()));
-                    }
-                }
-                tool_idx += 1;
-            } else if role == "assistant"
-                && obj.get("tool_calls").and_then(|v| v.as_array()).is_some()
-            {
+            if role == "assistant" && obj.get("tool_calls").and_then(|v| v.as_array()).is_some() {
                 let mut calls = Vec::new();
                 for c in obj["tool_calls"].as_array().unwrap() {
                     let mut cobj = c.as_object().cloned().unwrap_or_default();
@@ -91,14 +130,21 @@ impl ChatRenderer {
                     cobj.insert("function".into(), JsonValue::Object(fn_obj));
                     calls.push(JsonValue::Object(cobj));
                 }
-                last_calls = calls.clone();
-                tool_idx = 0;
                 obj.insert("tool_calls".into(), JsonValue::Array(calls));
-            } else {
-                last_calls.clear();
-                tool_idx = 0;
             }
             norm_msgs.push(JsonValue::Object(obj));
+        }
+
+        // Scope IDs to the immediately following block of tool results.
+        let mut rest = norm_msgs.as_mut_slice();
+        while let Some((msg, tail)) = rest.split_first_mut() {
+            rest = tail;
+            if msg["role"] == "assistant"
+                && let Some(calls) = msg["tool_calls"].as_array()
+            {
+                let n = rest.iter().take_while(|m| m["role"] == "tool").count();
+                align_results(calls, &mut rest[..n])?;
+            }
         }
 
         let effort = match reasoning_effort.unwrap_or("xhigh") {
@@ -616,6 +662,68 @@ mod tests {
     const OPEN: &str = "<atem:function_calls>\n<atem:invoke name=\"write\">\n";
     const BODY: &str = "<atem:parameter name=\"path\">probe.txt</atem:parameter>\n<atem:parameter name=\"content\">  π \"x\" &amp;\n</atem:parameter>";
     const END: &str = "\n</atem:invoke>\n</atem:function_calls>";
+
+    fn calls() -> Vec<JsonValue> {
+        vec![
+            json!({"id":"a","function":{"name":"read"}}),
+            json!({"id":"b","function":{"name":"bash"}}),
+            json!({"id":"c","function":{"name":"read"}}),
+        ]
+    }
+
+    #[test]
+    fn result_ids_override_arrival_order_including_same_name_calls() {
+        let mut results = [
+            json!({"tool_call_id":"c","content":"third"}),
+            json!({"tool_call_id":"a","content":"first"}),
+            json!({"tool_call_id":"b","name":"bash","content":[{"text":"second"}]}),
+        ];
+        align_results(&calls(), &mut results).unwrap();
+        assert_eq!(
+            results[0],
+            json!({"tool_call_id":"a","name":"read","content":"first"})
+        );
+        assert_eq!(
+            results[1],
+            json!({"tool_call_id":"b","name":"bash","content":[{"text":"second"}]})
+        );
+        assert_eq!(
+            results[2],
+            json!({"tool_call_id":"c","name":"read","content":"third"})
+        );
+    }
+
+    #[test]
+    fn mixed_legacy_results_only_consume_unmatched_calls() {
+        let mut results = [
+            json!({"content":"third"}),
+            json!({"name":"bash","content":"second"}),
+            json!({"tool_call_id":"a","content":"first"}),
+        ];
+        align_results(&calls(), &mut results).unwrap();
+        assert_eq!(results[0]["content"], "first");
+        assert_eq!(results[1]["content"], "second");
+        assert_eq!(results[2], json!({"content":"third","name":"read"}));
+        let mut partial = [json!({"tool_call_id":"b","content":"result"})];
+        align_results(&calls(), &mut partial).unwrap();
+        assert_eq!(partial[0]["name"], "bash");
+    }
+
+    #[test]
+    fn invalid_tool_ids_never_borrow_a_name_from_position() {
+        for result in [
+            json!({"tool_call_id":"other"}),
+            json!({"tool_call_id":1}),
+            json!({"tool_call_id":"a","name":"bash"}),
+        ] {
+            assert!(align_results(&calls(), &mut [result]).is_err());
+        }
+        let result = json!({"tool_call_id":"a","content":"one"});
+        assert!(align_results(&calls(), &mut [result.clone(), result.clone()]).is_err());
+        let mut duplicate = calls();
+        duplicate[1]["id"] = json!("a");
+        assert!(align_results(&duplicate, &mut [result]).is_err());
+    }
 
     fn parser() -> GlimmerParser {
         GlimmerParser::new(&[json!({"function":{"name":"write","parameters":{
