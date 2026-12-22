@@ -43,6 +43,30 @@ class HistoryTest(unittest.TestCase):
         expected = history(["read", "bash"], [0, 1]) + history(["grep", "find"], [0, 1])
         self.assertEqual(render(first + second), render(expected))
 
+    def test_long_repeated_read_history_keeps_each_result(self):
+        # Stress the renderer without asking the GPU to generate 108 turns.
+        messages = []
+        expected = []
+        for turn in range(108):
+            user, assistant, second, first = history(["read", "read"], [1, 0])
+            if not messages:
+                messages.append(user)
+            for index, result in enumerate([first, second]):
+                uid = f"call-{turn}-{index}"
+                assistant["tool_calls"][index]["id"] = uid
+                result["tool_call_id"] = uid
+                result["content"] = f"source s{turn}-{index}: value {index}"
+                expected.append(result["content"])
+            messages.extend([assistant, second, first])
+
+        prompt = render(messages)
+        marker = '<tool_output name="read">\n'
+        actual = [block.split("\n</tool_output>", 1)[0] for block in prompt.split(marker)[1:]]
+        self.assertEqual(actual, expected)
+        # A correction to the newest result must survive the repeated prefix.
+        messages[-2]["content"] = "updated final result"
+        self.assertEqual(render(messages), prompt.replace(expected[-1], "updated final result"))
+
     def test_unknown_result(self):
         messages = history(["read", "bash"], [0, 1])
         messages[-1]["tool_call_id"] = "unknown"

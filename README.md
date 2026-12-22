@@ -356,6 +356,36 @@ leaves ordinary prompt KV reuse and the separate opt-in retry setting
 unchanged. Mesh repeats its speed prompt. Report fresh and warm rates separately
 when interpreting its average, since different prompts usually see no hits.
 
+### Tool-loop regression checks
+
+Run `python3 tests/tool_loops.py` for offline scoring tests. With a local
+server on port 8090, `python3 tests/tool_history.py` checks rendering,
+including 108 turns with 216 out-of-order read results and a changed last
+result. Rendering uses no GPU generation.
+
+For a bounded behavioral comparison on an idle GPU, run
+
+```bash
+python3 tests/tool_loops.py --live --compare --seeds 137 383 > tool-loops.jsonl
+```
+
+Each synthetic Swift history starts with successful repeated inspections.
+The probes cover one read, paired reads, grep, sed and alternating commands
+with either full results or shortened excerpts. For each case they try greedy
+decoding and one sampled run per seed at high reasoning effort. The comparison
+alternates which variant runs first. The warning variant adds a simulated
+runner reminder to the last result. Use `--notice` for that variant alone
+or omit both flags for the baseline alone.
+
+The harness never runs commands or edits files. It accepts only one
+structured request for the exact edit. A retry followed by that request
+counts as recovery. Three more consecutive turns containing only previously
+successful inspections count as a loop, even with fresh call IDs. A different
+query stops the replay and is reported separately. The live probe exits
+nonzero if any tested case misses the edit, including the baseline. Keep
+this diagnostic separate from deterministic CI. In production, the caller
+owns the retry limit and verification of actual file changes.
+
 ### Optional retry drafts
 
 For repeated chat requests, set `"retry_draft": true` on both the first
