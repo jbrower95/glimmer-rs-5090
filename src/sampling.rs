@@ -16,6 +16,27 @@ pub struct Sampling {
 }
 const _: () = assert!(std::mem::size_of::<Sampling>() == 32);
 
+/// Part of the graph key. Only sampled lanes read the shortlist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Sampler {
+    Greedy,
+    Tile64,
+    Full,
+}
+
+impl Sampler {
+    pub fn for_batch(batch: &[Sampling]) -> Self {
+        let mut mode = Self::Greedy;
+        for lane in batch.iter().filter(|lane| !lane.greedy()) {
+            if lane.top_k > 64 {
+                return Self::Full;
+            }
+            mode = Self::Tile64;
+        }
+        mode
+    }
+}
+
 impl Sampling {
     pub fn parse(req: &Value, prompt_len: usize) -> Result<Self, String> {
         let number = |key: &str, default: f32, max: f32| match &req[key] {
@@ -90,6 +111,19 @@ mod tests {
             (a.temperature, a.top_p, a.min_p, a.top_k, a.seed),
             (0.8, 0.7, 0.03, 11, u64::MAX)
         );
+    }
+
+    #[test]
+    fn sampler_tracks_widest_non_greedy_lane() {
+        let defaults = Sampling::parse(&json!({}), 7).unwrap();
+        let greedy = Sampling::parse(&json!({"temperature":0,"top_k":0}), 7).unwrap();
+        assert_eq!(Sampler::for_batch(&[greedy]), Sampler::Greedy);
+        assert_eq!(Sampler::for_batch(&[defaults, greedy]), Sampler::Tile64);
+        for k in [0, -1, 65, 512] {
+            let wide = Sampling::parse(&json!({"top_k":k}), 7).unwrap();
+            assert_eq!(Sampler::for_batch(&[defaults, wide]), Sampler::Full);
+            assert_eq!(Sampler::for_batch(&[wide, greedy, defaults]), Sampler::Full);
+        }
     }
 
     #[test]

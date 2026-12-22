@@ -271,6 +271,13 @@ next target prediction. Sampling may reduce draft acceptance and throughput.
 A fixed seed repeats the draws, though rounding can change logits under
 different batching, prefix cache and attention layouts.
 
+For batches in which every sampled lane uses top-k at most 64, the GPU
+keeps the best 64 tokens in each 4,096-token tile and merges those lists
+with a second stable sort. Any sampled lane requesting a wider or
+unbounded distribution selects the original full sort for the batch.
+Greedy lanes keep their argmax result. The CUDA graph cache distinguishes
+all three modes. Both sampling paths share the filter, RNG and workspace.
+
 The GPU test compares a captured graph to a CPU reference using synthetic
 logits. The HTTP test needs an idle server on port 8090.
 

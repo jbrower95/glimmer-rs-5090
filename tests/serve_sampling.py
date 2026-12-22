@@ -27,6 +27,18 @@ class SamplingTest(unittest.TestCase):
         e.exception.close()
         self.assertEqual(e.exception.code, 400)
 
+    def test_graph_reuse_across_shortlist_widths(self):
+        # Keep prompt shape and seed fixed. Switch between the two captured
+        # samplers and greedy before replaying each of the sampled graphs.
+        opts = dict(seed=1337, max_tokens=48)
+        self.complete(**opts)  # warm the shared prompt prefix
+        default = self.complete(**opts)
+        full = self.complete(**opts, top_k=0, top_p=.92, temperature=1.25)
+        self.complete(**opts, top_k=65)
+        self.complete(**opts, temperature=0)
+        self.assertEqual(default, self.complete(**opts, top_k=64))
+        self.assertEqual(full, self.complete(**opts, top_k=-1, top_p=.92, temperature=1.25))
+
     def test_mixed_batch(self):
         params = [{"temperature": 0}, {"top_k": 1}, {"seed": 47}, {"seed": 84}]
         with ThreadPoolExecutor(4) as pool:

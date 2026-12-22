@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <cub/device/device_segmented_radix_sort.cuh>
 #include <cub/block/block_scan.cuh>
+#include <cub/block/block_radix_sort.cuh>
 #include "answer_tree.cuh"
 
 namespace {
@@ -104,6 +105,36 @@ __global__ void draw(const __nv_bfloat16 *keys, const int *ids, int stride,
     }
 }
 
+// The first 64 entries per tile contain the global top 64. A discarded
+// entry already has 64 predecessors in its own tile. Both passes use
+// stable sorts with tiles and tokens laid out in ascending input order.
+constexpr int tile_threads = 256;
+constexpr int items = 16;
+constexpr int tile_size = tile_threads * items;
+constexpr int shortlist = 64; // Sampler::Tile64 in src/sampling.rs
+
+template<bool merge>
+__global__ void select64(const __nv_bfloat16 *input, const int *indices_in,
+                         int stride, int len, __nv_bfloat16 *out, int *ids) {
+    using Radix = cub::BlockRadixSort<__nv_bfloat16, tile_threads, items, int>;
+    __shared__ typename Radix::TempStorage tmp;
+    int dst = (blockIdx.y * gridDim.x + blockIdx.x) * shortlist;
+    int offset = blockIdx.y * stride;
+    __nv_bfloat16 keys[items];
+    int values[items];
+    #pragma unroll
+    for (int j = 0; j < items; ++j) {
+        int rank = (blockIdx.x * tile_threads + threadIdx.x) * items + j;
+        keys[j] = rank < len ? input[offset + rank] : __float2bfloat16(-INFINITY);
+        values[j] = merge && rank < len ? indices_in[offset + rank] : rank;
+    }
+    Radix(tmp).SortDescendingBlockedToStriped(keys, values);
+    if (threadIdx.x < shortlist) {
+        out[dst + threadIdx.x] = keys[0];
+        ids[dst + threadIdx.x] = values[0];
+    }
+}
+
 // Sort in bounded groups to avoid a workspace proportional to the context
 // pool or maximum batch size. No allocation or host readback during capture.
 using Sort = cub::DeviceSegmentedRadixSort;
@@ -122,7 +153,26 @@ extern "C" size_t glimmer_sampling_bytes(int stride) {
 
 extern "C" int glimmer_sample(const __nv_bfloat16 *logits, int *out, int rows,
     int vocab, int stride, float mult, float cap, const Sampling *params,
-    const int *positions, int per_seq, void *scratch, size_t bytes, cudaStream_t stream) {
+    const int *positions, int per_seq, int use_tile64, void *scratch, size_t bytes, cudaStream_t stream) {
+    // Reuse the full sort's scratch buffer. Fall back if the merge cannot
+    // fit in a single tile or a future batch size exceeds our workspace.
+    const int tiles = (vocab + tile_size - 1) / tile_size;
+    const int partial = tiles * shortlist;
+    const size_t count = size_t(rows) * (partial + shortlist);
+    if (use_tile64 && vocab >= shortlist && partial <= tile_size && rows <= 65535 &&
+        count * (sizeof(__nv_bfloat16) + sizeof(int)) <= bytes) {
+        auto *scores = static_cast<__nv_bfloat16*>(scratch);
+        auto *top = scores + rows * partial;
+        auto *indices_tmp = reinterpret_cast<int*>(scores + count);
+        auto *ids = indices_tmp + rows * partial;
+        select64<false><<<dim3(tiles, rows), tile_threads, 0, stream>>>(
+            logits, nullptr, stride, vocab, scores, indices_tmp);
+        select64<true><<<dim3(1, rows), tile_threads, 0, stream>>>(
+            scores, indices_tmp, partial, partial, top, ids);
+        draw<<<rows, threads, 0, stream>>>(top, ids, shortlist, params, positions,
+                                            per_seq, 0, mult, cap, out);
+        return cudaGetLastError();
+    }
     const int n = chunk * stride;
     auto *keys = static_cast<__nv_bfloat16*>(scratch);
     auto *ids = reinterpret_cast<int*>(keys + n);

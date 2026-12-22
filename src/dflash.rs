@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use crate::basalt_loader::BasaltMmap;
-use crate::sampling::Sampling;
+use crate::sampling::{Sampler, Sampling};
 use crate::checkpoint::{self, Checkpoints};
 use crate::cuda_ffi::*;
 use crate::engine::{GlimmerEngine, Nvfp4Matrix, PrecisionMode, FFN, HIDDEN, RMS_EPS, ROPE_THETA, VOCAB, VOCAB_PAD};
@@ -132,7 +132,7 @@ pub struct DFlashDrafter {
     // Captured CUDA Graphs for zero-overhead DFlash2 draft, ingest, AND unified Single-Mega-Graph!
     pub draft_graphs: std::collections::HashMap<(usize, bool), CudaGraphExec>,
     pub ingest_graphs: std::collections::HashMap<(usize, bool), CudaGraphExec>,
-    mega_graphs: std::collections::HashMap<(usize, usize, usize, u8, Stage), CudaGraphExec>,
+    mega_graphs: std::collections::HashMap<(usize, usize, usize, u8, Stage, Sampler), CudaGraphExec>,
 }
 
 impl DFlashDrafter {
@@ -947,7 +947,7 @@ impl DFlashDrafter {
         draft_w4a4: bool,
         proposal: Proposal,
     ) {
-        self.run_stage(eng, b, max_kv_len, verify_prec, draft_w4a4, proposal, Stage::Full, false);
+        self.run_stage(eng, b, max_kv_len, verify_prec, draft_w4a4, proposal, Stage::Full, Sampler::Greedy);
     }
 
     fn run_stage(
@@ -959,7 +959,7 @@ impl DFlashDrafter {
         draft_w4a4: bool,
         proposal: Proposal,
         stage: Stage,
-        sampled: bool,
+        sampler: Sampler,
     ) {
         // The graph reads the same input buffer on each launch. Stage new
         // guesses on its stream *before* launch, never during capture.
@@ -1004,7 +1004,7 @@ impl DFlashDrafter {
             PrecisionMode::HybridMlpFp4 => 1u8,
             PrecisionMode::FullW4A4 => 2u8,
         }) | (if draft_w4a4 { 16u8 } else { 0u8 }) | ((tree as u8) << 5) | ((retry as u8) << 6);
-        let key = (b, sg, ss, prec_id | ((sampled as u8) << 7), stage);
+        let key = (b, sg, ss, prec_id, stage, sampler);
 
         if let Some(&exec) = self.mega_graphs.get(&key) {
             cuda_check(unsafe { cudaGraphLaunch(exec, eng.stream) }, "megaGraphLaunch");
@@ -1139,8 +1139,8 @@ impl DFlashDrafter {
             // Draw from the *target* at each logical depth. The verifier
             // accepts only edges equal to that draw. Siblings at the same
             // depth share a counter, but only one path can be committed.
-            if sampled {
-                this.sample_target(eng, total_m, total_m / b, eng.d_positions.ptr.cast());
+            if sampler != Sampler::Greedy {
+                this.sample_target(eng, total_m, total_m / b, eng.d_positions.ptr.cast(), sampler);
             }
             unsafe {
                 glimmer_dflash_mega_accept(
@@ -1205,13 +1205,14 @@ impl DFlashDrafter {
         }
     }
 
-    fn sample_target(&self, eng: &GlimmerEngine, rows: usize, per_seq: usize, positions: *const i32) {
+    fn sample_target(&self, eng: &GlimmerEngine, rows: usize, per_seq: usize, positions: *const i32, sampler: Sampler) {
         cuda_check(unsafe {
             glimmer_sample(
                 eng.d_logits.ptr, eng.d_out_tokens.ptr.cast(), rows as i32,
                 VOCAB as i32, VOCAB_PAD as i32, crate::engine::OUTPUT_MULT,
                 crate::engine::SOFTCAP, self.d_sampling.ptr, positions, per_seq as i32,
-                self.sample_workspace.ptr, self.sample_workspace.bytes, eng.stream,
+                (sampler == Sampler::Tile64) as i32, self.sample_workspace.ptr,
+                self.sample_workspace.bytes, eng.stream,
             )
         }, "target sampling");
     }
@@ -1351,7 +1352,7 @@ impl DFlashDrafter {
                         // use the absolute output offset, never restart the RNG.
                         sampling.prefill_offset = total_len as i32 - sampling.prompt_len;
                         self.d_sampling.copy_from_slice_async(&[sampling], eng.stream);
-                        self.sample_target(eng, 1, 1, std::ptr::null());
+                        self.sample_target(eng, 1, 1, std::ptr::null(), Sampler::for_batch(&[sampling]));
                     }
                     cuda_check(cudaStreamSynchronize(eng.stream), "delta prefill sync");
                 }
@@ -1384,8 +1385,8 @@ impl DFlashDrafter {
         let b = seq_ids.len();
         assert!(b >= 1 && b <= self.max_batch);
         assert_eq!(sampling.len(), b);
-        let sampled = sampling.iter().any(|s| !s.greedy());
-        if sampled {
+        let sampler = Sampler::for_batch(sampling);
+        if sampler != Sampler::Greedy {
             // A prefill may have overwritten the same buffer even if the
             // previous active batch survived, so refresh on every launch.
             self.d_sampling.copy_from_slice_async(sampling, eng.stream);
@@ -1414,16 +1415,16 @@ impl DFlashDrafter {
         }
         if let Some(window) = checkpoint_window.filter(|_| self.checkpoints.is_some()) {
             assert!(b == 1 && matches!(proposal, Proposal::Tree) && verify_prec == PrecisionMode::FullW4A4);
-            self.run_stage(eng, b, max_kv_len, verify_prec, draft_w4a4, proposal, Stage::Draft, sampled);
+            self.run_stage(eng, b, max_kv_len, verify_prec, draft_w4a4, proposal, Stage::Draft, sampler);
             hit = self.checkpoints.as_mut().unwrap().lookup(
                 eng, self.tree_kv.as_ref().unwrap(), seq_ids[0] as usize, window, ctx_lens[0] as usize);
             if !hit {
-                self.run_stage(eng, b, max_kv_len, verify_prec, draft_w4a4, proposal, Stage::Early, sampled);
+                self.run_stage(eng, b, max_kv_len, verify_prec, draft_w4a4, proposal, Stage::Early, sampler);
             }
             self.checkpoints.as_ref().unwrap().transfer(eng, self.tree_kv.as_ref().unwrap(), window, hit);
-            self.run_stage(eng, b, max_kv_len, verify_prec, draft_w4a4, proposal, Stage::Finish, sampled);
+            self.run_stage(eng, b, max_kv_len, verify_prec, draft_w4a4, proposal, Stage::Finish, sampler);
         } else {
-            self.run_stage(eng, b, max_kv_len, verify_prec, draft_w4a4, proposal, Stage::Full, sampled);
+            self.run_stage(eng, b, max_kv_len, verify_prec, draft_w4a4, proposal, Stage::Full, sampler);
         }
         unsafe {
             cuda_check(
