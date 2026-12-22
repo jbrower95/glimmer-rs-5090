@@ -4,7 +4,7 @@ use crate::basalt_loader::BasaltMmap;
 use crate::chat::{
     ChatRenderer, GlimmerParser, ParseEvent, ParsedToolCall, forced_tool_opening, normalize_tools,
 };
-use crate::dflash::{DFLASH_BLOCK, DFlashDrafter, Proposal, TREE_ROWS};
+use crate::dflash::{DFLASH_BLOCK, DFlashDrafter, Proposal, TREE_ROWS, TreeEnd};
 use crate::engine::{GlimmerEngine, PrecisionMode};
 use crate::tokenizer::{BpeTokenizer, StreamDetokenizer};
 use axum::Router;
@@ -35,6 +35,7 @@ pub struct ServerConfig {
     pub slots: usize,
     pub slot_global_ctx: usize,
     pub reserve_answer: bool,
+    pub verification_cache: bool,
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
@@ -45,6 +46,10 @@ pub struct BudgetTiming {
     transition_ms: f64,
     header_tokens: usize,
     tree_windows: usize,
+    tree_output_limit: usize,
+    tree_full_block: usize,
+    tree_outside_shortlist: usize,
+    tree_pruned: usize,
     retry_windows: usize,
     retry_accepted: usize,
 }
@@ -584,8 +589,10 @@ fn engine_worker_loop(
                 let prompt_n = delta.len();
                 let parser = GlimmerParser::new(&req.tools);
                 let detok = StreamDetokenizer::new(&tok, req.parse_chat);
-                let checkpoint_enabled =
-                    req.verification_cache && slots[base_slot].hot_prefix > 0 && !req.retry_draft;
+                let checkpoint_enabled = cfg.verification_cache
+                    && req.verification_cache
+                    && slots[base_slot].hot_prefix > 0
+                    && !req.retry_draft;
                 let mut act = ActiveReq {
                     req,
                     base_slot,
@@ -681,7 +688,7 @@ fn engine_worker_loop(
         let checkpoint_window = (active[0].checkpoint_enabled
             && active[0].windows < crate::checkpoint::WINDOWS)
             .then_some(active[0].windows);
-        let (committed_batch, checkpoint_hit) = df.step_mega_batch(
+        let (committed_batch, checkpoint_hit, tree_end) = df.step_mega_batch(
             eng,
             &seq_ids,
             &anchors,
@@ -691,6 +698,7 @@ fn engine_worker_loop(
             PrecisionMode::FullW4A4,
             true,
             proposal,
+            active[0].req.max_tokens.saturating_sub(active[0].generated_count),
             checkpoint_window,
         );
         if checkpoint_hit {
@@ -705,7 +713,15 @@ fn engine_worker_loop(
             a.windows += 1;
             if let Some(budget) = a.budget.as_mut() {
                 match proposal {
-                    Proposal::Tree => budget.tree_windows += 1,
+                    Proposal::Tree => {
+                        budget.tree_windows += 1;
+                        match tree_end.expect("solo tree result") {
+                            TreeEnd::OutputLimit => budget.tree_output_limit += 1,
+                            TreeEnd::FullBlock => budget.tree_full_block += 1,
+                            TreeEnd::OutsideShortlist => budget.tree_outside_shortlist += 1,
+                            TreeEnd::Pruned => budget.tree_pruned += 1,
+                        }
+                    }
                     Proposal::Retry(_) => {
                         budget.retry_windows += 1;
                         budget.retry_accepted += n_commit - 1;
@@ -758,6 +774,10 @@ fn engine_worker_loop(
                     transition_ms: start.elapsed().as_secs_f64() * 1000.0,
                     header_tokens: answer_header.len(),
                     tree_windows: 0,
+                    tree_output_limit: 0,
+                    tree_full_block: 0,
+                    tree_outside_shortlist: 0,
+                    tree_pruned: 0,
                     retry_windows: 0,
                     retry_accepted: 0,
                 });
@@ -980,6 +1000,8 @@ async fn handle_status(State(st): State<Arc<AppState>>) -> Json<JsonValue> {
     Json(json!({
         "service": "glimmer-rs",
         "model": MODEL_ID,
+        "verification_cache": st.cfg.verification_cache,
+        "reserve_answer": st.cfg.reserve_answer,
         "loaded": loaded,
         "loading": loading,
         "load": null,

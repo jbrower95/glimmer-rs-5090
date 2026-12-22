@@ -419,6 +419,7 @@ fn main() {
             let mut slots = server::DEFAULT_SLOTS;
             let mut slot_ctx = server::SLOT_GLOBAL_CTX;
             let mut reserve_answer = false;
+            let mut verification_cache = std::env::var("GLIMMER_VERIFICATION_CACHE").as_deref() != Ok("0");
             let mut i = 2usize;
             while i < args.len() {
                 match args[i].as_str() {
@@ -438,6 +439,10 @@ fn main() {
                         slots = args[i + 1].parse().expect("valid slots");
                         i += 2;
                     }
+                    "--no-verification-cache" => {
+                        verification_cache = false;
+                        i += 1;
+                    }
                     "--reserve-answer" => {
                         reserve_answer = true;
                         i += 1;
@@ -456,6 +461,7 @@ fn main() {
                 slots,
                 slot_global_ctx: slot_ctx,
                 reserve_answer,
+                verification_cache,
             });
         }
         "test-tok" => {

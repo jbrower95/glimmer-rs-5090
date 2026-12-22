@@ -6,6 +6,8 @@
 namespace answer_tree {
 constexpr int rows = 32;
 constexpr int tagged_length = -rows;
+// Solo prep stores the depth limit immediately after the 32 masks.
+constexpr int depth_index = 1 + rows;
 __device__ __forceinline__ bool visible(unsigned mask, int offset) {
     return offset < 0 || ((mask >> (offset & 31)) & 1u);
 }

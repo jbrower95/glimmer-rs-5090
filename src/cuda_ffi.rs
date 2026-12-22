@@ -494,6 +494,7 @@ unsafe extern "C" {
         n_layers: i32,
         seq: *const i32,
         lengths: *const i32,
+        candidates: *const i32,
         stream: CudaStream,
     ) -> i32;
 

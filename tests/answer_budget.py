@@ -24,6 +24,9 @@ class BudgetTest(unittest.TestCase):
         self.assertGreaterEqual(budget["tokens_before"], body["max_tokens"] // 2)
         self.assertLess(budget["tokens_before"] + budget["header_tokens"], body["max_tokens"])
         self.assertGreater(budget["transition_ms"], 0)
+        reasons = ("tree_output_limit", "tree_full_block", "tree_outside_shortlist", "tree_pruned")
+        self.assertEqual(sum(budget[k] for k in reasons), budget["tree_windows"])
+        self.assertLessEqual(budget["tree_output_limit"], 1)
         return budget
 
     def test_short_context(self):

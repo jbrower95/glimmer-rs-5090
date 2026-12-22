@@ -531,14 +531,12 @@ __global__ void __launch_bounds__(128, 2) dflash_block_attn_wmma_split_kernel(
             partial_m[ml_idx0] = m0; partial_l[ml_idx0] = l0;
             partial_m[ml_idx1] = m1; partial_l[ml_idx1] = l1;
         }
-        float* dst0 = partial_o + ml_idx0 * 128;
-        float* dst1 = partial_o + ml_idx1 * 128;
+        // Preserve the MMA result as pairs of FP16 values until the merge.
+        auto* packed = reinterpret_cast<uint32_t*>(partial_o);
 #pragma unroll
         for (int d = 0; d < 16; ++d) {
-            float2 f0 = __half22float2(*reinterpret_cast<__half2*>(&O[d][0]));
-            float2 f1 = __half22float2(*reinterpret_cast<__half2*>(&O[d][1]));
-            dst0[d * 8 + t_lane * 2] = f0.x; dst0[d * 8 + t_lane * 2 + 1] = f0.y;
-            dst1[d * 8 + t_lane * 2] = f1.x; dst1[d * 8 + t_lane * 2 + 1] = f1.y;
+            packed[ml_idx0 * 64 + d * 4 + t_lane] = O[d][0];
+            packed[ml_idx1 * 64 + d * 4 + t_lane] = O[d][1];
         }
     }
 }
@@ -564,7 +562,7 @@ __global__ void dflash_attn_merge_kernel(
         if (ls > 0.0f) {
             float w = __expf(partial_m[ml_idx] - m_max);
             l_sum += ls * w;
-            o_acc += partial_o[ml_idx * 128 + d] * w;
+            o_acc += __half2float(reinterpret_cast<const __half*>(partial_o)[ml_idx * 128 + d]) * w;
         }
     }
     float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
@@ -711,6 +709,7 @@ __global__ void dflash_candidate_select_kernel(
     __shared__ int child[answer_tree::rows];
     float pending = -INFINITY;
     const int start = Tree ? positions[0] : 0;
+    const int max_depth = Tree ? lengths[answer_tree::depth_index] : 15;
     __syncthreads();
     if (threadIdx.x == 0) {
         selected[0] = prev_tok;
@@ -725,30 +724,31 @@ __global__ void dflash_candidate_select_kernel(
 
     for (int pos = 1; pos < (Tree ? answer_tree::rows : DFLASH_BLOCK_SIZE); ++pos) {
         const int depth = Tree ? __popc(masks[pos - 1]) : pos;
-        // Depth 15 is a leaf. Keep all lanes participating in the block
-        // reductions but never index beyond the last prediction row.
-        const size_t row = (size_t)b * 16 + min(depth, 15);
-        prev_tok = selected[pos - 1];
-        const int cid = cand_ids[row * 16 + k];
+        // Leaves still participate in the reductions over earlier parents.
+        const size_t row = (size_t)b * 16 + depth;
+        if (depth <= max_depth) {
+            prev_tok = selected[pos - 1];
+            const int cid = cand_ids[row * 16 + k];
 
-        const uint4 hp4 = __ldg(&reinterpret_cast<const uint4*>(h_proj + row * 256)[lane]);
-        const uint4 pr4 = __ldg(&reinterpret_cast<const uint4*>(pred_cb + (size_t)prev_tok * 256)[lane]);
-        const uint4 sc4 = __ldg(&reinterpret_cast<const uint4*>(succ_cb + (size_t)cid * 256)[lane]);
-        const __nv_bfloat162* hpb = reinterpret_cast<const __nv_bfloat162*>(&hp4);
-        const __nv_bfloat162* prb = reinterpret_cast<const __nv_bfloat162*>(&pr4);
-        const __nv_bfloat162* scb = reinterpret_cast<const __nv_bfloat162*>(&sc4);
+            const uint4 hp4 = __ldg(&reinterpret_cast<const uint4*>(h_proj + row * 256)[lane]);
+            const uint4 pr4 = __ldg(&reinterpret_cast<const uint4*>(pred_cb + (size_t)prev_tok * 256)[lane]);
+            const uint4 sc4 = __ldg(&reinterpret_cast<const uint4*>(succ_cb + (size_t)cid * 256)[lane]);
+            const __nv_bfloat162* hpb = reinterpret_cast<const __nv_bfloat162*>(&hp4);
+            const __nv_bfloat162* prb = reinterpret_cast<const __nv_bfloat162*>(&pr4);
+            const __nv_bfloat162* scb = reinterpret_cast<const __nv_bfloat162*>(&sc4);
 
-        float dot = 0.0f;
+            float dot = 0.0f;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            float2 fh = __bfloat1622float2(hpb[j]);
-            float2 fp = __bfloat1622float2(prb[j]);
-            float2 fs = __bfloat1622float2(scb[j]);
-            dot = fmaf(fh.x * fp.x, fs.x, dot);
-            dot = fmaf(fh.y * fp.y, fs.y, dot);
+            for (int j = 0; j < 4; ++j) {
+                float2 fh = __bfloat1622float2(hpb[j]);
+                float2 fp = __bfloat1622float2(prb[j]);
+                float2 fs = __bfloat1622float2(scb[j]);
+                dot = fmaf(fh.x * fp.x, fs.x, dot);
+                dot = fmaf(fh.y * fp.y, fs.y, dot);
+            }
+            dot = warp_reduce_sum(dot);
+            if (lane == 0) scores[k] = cand_scores[row * 16 + k] + dot;
         }
-        dot = warp_reduce_sum(dot);
-        if (lane == 0) scores[k] = cand_scores[row * 16 + k] + dot;
         __syncthreads();
 
         // Normalize the new siblings before comparing different depths.
@@ -756,7 +756,7 @@ __global__ void dflash_candidate_select_kernel(
         const int owner = threadIdx.x >> 4;
         const int jlane = threadIdx.x & 15;
         const unsigned group = lane < 16 ? 0xffffu : 0xffff0000u;
-        if (owner == pos - 1 && depth < 16) {
+        if (owner == pos - 1 && depth <= max_depth) {
             float score = scores[jlane];
             if (Tree) {
                 score *= 0.65f;
@@ -841,6 +841,13 @@ __global__ void dflash_mega_prep_kernel(
         eng_batch_seq_ids[b] = seq;
         eng_batch_q_offs[b] = b * 16;
         eng_batch_q_lens[b] = tree ? answer_tree::tagged_length : 16;
+        if (tree) {
+            // Each path ends in a target bonus token. Spend spare rows on
+            // siblings. Two levels are needed to fill 31 distinct guesses
+            // from a 16-wide shortlist even for a one-token remainder.
+            const int remaining = ctx_lens_b[1] - ctx_len;
+            eng_batch_q_lens[answer_tree::depth_index] = min(15, max(2, remaining - 1));
+        }
         eng_batch_q_pos0[b] = ctx_len;
     }
 }
@@ -886,7 +893,8 @@ __global__ void dflash_mega_accept_kernel(
 // The final prediction is the next anchor, as in linear speculation.
 __global__ void answer_tree_accept(
     const int32_t* draft, const int32_t* preds, int32_t* anchor,
-    int32_t* context, int32_t* positions, int32_t* count, int32_t* tokens, const int32_t* masks
+    int32_t* context, int32_t* positions, int32_t* count, int32_t* tokens, const int32_t* masks,
+    const int32_t* candidates
 ) {
     const int start = *context;
     int node = 0, n = 0;
@@ -902,6 +910,16 @@ __global__ void answer_tree_accept(
         }
         if (child < 0) break;
         node = child;
+    }
+    // The bonus prediction would need a child at depth n. Report its
+    // shortlist membership in an unused word of the fixed 16-token copy.
+    // A full path uses every word and needs no diagnostic.
+    if (n < DFLASH_BLOCK_SIZE) {
+        int found = 0;
+#pragma unroll
+        for (int j = 0; j < 16; ++j)
+            found |= candidates[16 * n + j] == tokens[n - 1];
+        tokens[DFLASH_BLOCK_SIZE - 1] = found;
     }
     *anchor = tokens[n - 1];
     *context = start + n;
@@ -1161,11 +1179,12 @@ int glimmer_dflash_mega_accept(
     const int32_t* draft_tokens, const int32_t* target_preds,
     int32_t* anchors_b, int32_t* ctx_lens_b, int32_t* eng_positions,
     int32_t* commit_counts, int32_t* commit_tokens,
-    int B, const KvPlanes* layers, int n_layers, const int32_t* seq, const int32_t* lengths, cudaStream_t stream
+    int B, const KvPlanes* layers, int n_layers, const int32_t* seq, const int32_t* lengths,
+    const int32_t* candidates, cudaStream_t stream
 ) {
     if (layers) {
         answer_tree_accept<<<1, 1, 0, stream>>>(draft_tokens, target_preds, anchors_b,
-            ctx_lens_b, eng_positions, commit_counts, commit_tokens, lengths + 1);
+            ctx_lens_b, eng_positions, commit_counts, commit_tokens, lengths + 1, candidates);
         answer_tree_promote<<<n_layers, answer_tree::rows * 32, 0, stream>>>(
             layers, seq, eng_positions);
         return 0;
