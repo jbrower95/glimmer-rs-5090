@@ -493,7 +493,7 @@ __device__ __forceinline__ void ldmatrix_x4_trans(
     );
 }
 
-template <int KV_IS_INT8, int NTHREADS>
+template <int KV_IS_INT8, int NTHREADS, bool PackedInt8 = false>
 __device__ __forceinline__ void load_kv_tile64_fa2(
     __half* __restrict__ s_K, // [64, 136]
     __half* __restrict__ s_V, // [64, 136]
@@ -544,14 +544,35 @@ __device__ __forceinline__ void load_kv_tile64_fa2(
                 const __half2 vs2 = __half2half2(__ldg(&v_scales[sc_idx]));
                 const uint4 kv4 = __ldg(&reinterpret_cast<const uint4*>(k_cache)[base]);
                 const uint4 vv4 = __ldg(&reinterpret_cast<const uint4*>(v_cache)[base]);
-                const int8_t* kb = reinterpret_cast<const int8_t*>(&kv4);
-                const int8_t* vb = reinterpret_cast<const int8_t*>(&vv4);
-                __half2* dk2 = reinterpret_cast<__half2*>(dk);
-                __half2* dv2 = reinterpret_cast<__half2*>(dv);
+                if constexpr (PackedInt8) {
+                    // Rebase signed bytes to 0..255. With high byte 0x64,
+                    // each half is exactly 1024+(x+128), so subtract 1152.
+                    const __half2 bias = __float2half2_rn(1152.f);
+                    #pragma unroll
+                    for (int j=0; j<4; ++j) {
+                        unsigned k = reinterpret_cast<const unsigned*>(&kv4)[j] ^ 0x80808080u;
+                        unsigned v = reinterpret_cast<const unsigned*>(&vv4)[j] ^ 0x80808080u;
+                        unsigned k0 = __byte_perm(k, 0x64646464, 0x4140);
+                        unsigned k1 = __byte_perm(k, 0x64646464, 0x4342);
+                        unsigned v0 = __byte_perm(v, 0x64646464, 0x4140);
+                        unsigned v1 = __byte_perm(v, 0x64646464, 0x4342);
+                        auto *a = reinterpret_cast<__half2*>(dk);
+                        auto *b = reinterpret_cast<__half2*>(dv);
+                        a[2*j] = __hmul2(__hsub2(*reinterpret_cast<__half2*>(&k0), bias), ks2);
+                        a[2*j+1] = __hmul2(__hsub2(*reinterpret_cast<__half2*>(&k1), bias), ks2);
+                        b[2*j] = __hmul2(__hsub2(*reinterpret_cast<__half2*>(&v0), bias), vs2);
+                        b[2*j+1] = __hmul2(__hsub2(*reinterpret_cast<__half2*>(&v1), bias), vs2);
+                    }
+                } else {
+                    const int8_t* kb = reinterpret_cast<const int8_t*>(&kv4);
+                    const int8_t* vb = reinterpret_cast<const int8_t*>(&vv4);
+                    __half2* dk2 = reinterpret_cast<__half2*>(dk);
+                    __half2* dv2 = reinterpret_cast<__half2*>(dv);
 #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    dk2[j] = __hmul2(__halves2half2(__int2half_rn(kb[2 * j]), __int2half_rn(kb[2 * j + 1])), ks2);
-                    dv2[j] = __hmul2(__halves2half2(__int2half_rn(vb[2 * j]), __int2half_rn(vb[2 * j + 1])), vs2);
+                    for (int j = 0; j < 8; ++j) {
+                        dk2[j] = __hmul2(__halves2half2(__int2half_rn(kb[2 * j]), __int2half_rn(kb[2 * j + 1])), ks2);
+                        dv2[j] = __hmul2(__halves2half2(__int2half_rn(vb[2 * j]), __int2half_rn(vb[2 * j + 1])), vs2);
+                    }
                 }
             } else {
                 reinterpret_cast<uint4*>(dk)[0] = make_uint4(0, 0, 0, 0);
@@ -568,7 +589,7 @@ __device__ __forceinline__ void load_kv_tile64_fa2(
 //   - 16 warps (512 threads) = ALL 16 Q heads of a KV head share ONE KV tile load (2x less GDDR7 KV BW!)
 //   - 1 single uint4 INT8 load per thread for TK=64 (zero loop, 2x faster KV dequant!)
 // ============================================================================
-template <int KV_IS_INT8>
+template <int KV_IS_INT8, bool Linear16 = false>
 __global__ void __launch_bounds__(256, 2) gqa_flash_decode_q16_wmma_kernel(
     const __half* __restrict__ q_in,
     const void* __restrict__ k_cache,
@@ -603,8 +624,8 @@ __global__ void __launch_bounds__(256, 2) gqa_flash_decode_q16_wmma_kernel(
     const int seq = seq_ids[b];
     const int tile = blockIdx.z * 16;
     const int q_off = q_offsets[b] + tile;
-    const bool tree = q_lens[b] == answer_tree::tagged_length;
-    const int n_r = tree ? 16 : q_lens[b];
+    const bool tree = !Linear16 && q_lens[b] == answer_tree::tagged_length;
+    const int n_r = (Linear16 || tree) ? 16 : q_lens[b];
     const unsigned path1 = tree ? q_lens[1 + tile + r1] : ~0u;
     const unsigned path0 = tree ? q_lens[1 + tile + r0] : ~0u;
     const int pos0 = q_pos0[b];
@@ -665,7 +686,7 @@ __global__ void __launch_bounds__(256, 2) gqa_flash_decode_q16_wmma_kernel(
 
     for (int kt = s_k_start; kt < s_k_end; kt += FA2_TK) {
         const int tlen = min(FA2_TK, s_k_end - kt);
-        load_kv_tile64_fa2<KV_IS_INT8, 256>(s_K, s_V, k_cache, v_cache, k_scales, v_scales, seq, kv_h, kv_cap, is_ring, kt, tlen);
+        load_kv_tile64_fa2<KV_IS_INT8, 256, Linear16>(s_K, s_V, k_cache, v_cache, k_scales, v_scales, seq, kv_h, kv_cap, is_ring, kt, tlen);
         __syncthreads();
 
         uint32_t Sh[8][2];
@@ -1061,6 +1082,62 @@ __global__ void gqa_flash_decode_merge_kernel(
 // Kernel 3b: FUSED Split-KV Merge + Attention Output Gate (sigmoid) + NVFP4 Quantization!
 // Eliminates 52 launches/step AND 52 full writes+reads of d_attn_out[M, 4096]!
 // Grid: (M_pad, 32), Threads: 128 (8 exact 16-elem NVFP4 groups per block, zero smem!)
+// One warp per head. A lane loads four adjacent values so the softmax
+// denominator and gate scaling can be shared without a block reduction.
+template<int Splits>
+__global__ void gqa_merge_gate_vec4_kernel(
+    const float* __restrict__ partial_o, const float* __restrict__ partial_m,
+    const float* __restrict__ partial_l, const __nv_bfloat16* __restrict__ qgkv,
+    uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
+    int M, int M_pad, int num_splits, float act_scale
+) {
+    const int row = blockIdx.x;
+    const int head = blockIdx.y * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int group = head * 8 + lane / 4;
+    const int dst = row * 1024 + head * 32 + lane;
+    if (row >= M) {
+        reinterpret_cast<uint16_t*>(codes)[dst] = 0;
+        if (!(lane & 3)) scales[nvfp4_scale_offset(row, group, 64)] = 0;
+        return;
+    }
+    if constexpr (Splits) num_splits = Splits;
+    float mx = -1e30f;
+    const int start = row * num_splits * 32 + head;
+    for (int s = 0; s < num_splits; ++s) mx = fmaxf(mx, partial_m[start + 32*s]);
+    float sum = 0.f, out[4] = {};
+    for (int s = 0; s < num_splits; ++s) {
+        const int off = start + 32*s;
+        const float l = partial_l[off];
+        if (l > 0.f) {
+            float w = __expf(partial_m[off] - mx);
+            sum += l * w;
+            const uint2 raw = reinterpret_cast<const uint2*>(partial_o)[off * 32 + lane];
+            #pragma unroll
+            for (int j=0; j<4; ++j)
+                out[j] += __half2float(reinterpret_cast<const __half*>(&raw)[j]) * w;
+        }
+    }
+    float inv = sum > 0.f ? 1.f/sum : 0.f;
+    const uint2 gate = reinterpret_cast<const uint2*>(qgkv + size_t(row)*GLIMMER_QGKV_DIM + GLIMMER_Q_DIM)[head*32+lane];
+    float amax = 0.f;
+#pragma unroll
+    for (int j=0; j<4; ++j) {
+        float gv = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(&gate)[j]);
+        out[j] = (out[j] * inv) / (1.f + __expf(-gv));
+        amax = fmaxf(amax, fabsf(out[j]));
+    }
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 1));
+    uint8_t sc = f32_to_ue4m3(amax * (1.f / (6.f * act_scale)));
+    float eff = ue4m3_to_f32(sc) * act_scale;
+    float mul = eff > 0.f ? 1.f / eff : 0.f;
+    uint16_t pair = f32x2_to_e2m1x2(out[0]*mul, out[1]*mul)
+                  | (uint16_t(f32x2_to_e2m1x2(out[2]*mul, out[3]*mul)) << 8);
+    reinterpret_cast<uint16_t*>(codes)[dst] = pair;
+    if (!(lane & 3)) scales[nvfp4_scale_offset(row, group, 64)] = sc;
+}
+
 template <bool Packed, int Splits = 0>
 __global__ void gqa_merge_gate_to_nvfp4_kernel(
     const float* __restrict__ partial_o,
@@ -1423,7 +1500,12 @@ int glimmer_gqa_decode_flash_ex(
     } else {
         dim3 q16_grid(num_splits, batch_size * 4, batch_size == 1 && total_q_rows == 32 ? 2 : 1);
         if (kv_is_int8) {
-            gqa_flash_decode_q16_wmma_kernel<1><<<q16_grid, 256, 0, stream>>>(
+            // Multi-sequence decode has at most 16 queries per sequence.
+            // A full batch therefore has no ragged rows or tree masks.
+            auto decode = batch_size > 1 && total_q_rows == batch_size * 16
+                        ? gqa_flash_decode_q16_wmma_kernel<1, true>
+                        : gqa_flash_decode_q16_wmma_kernel<1>;
+            decode<<<q16_grid, 256, 0, stream>>>(
                 reinterpret_cast<const __half*>(q_fp16),
                 k_cache, v_cache,
                 reinterpret_cast<const __half*>(k_scales),
@@ -1452,6 +1534,11 @@ int glimmer_gqa_decode_flash_ex(
             auto merge = total_q_rows == batch_size ? gqa_merge_gate_to_nvfp4_kernel<false>
                        : num_splits == 8 ? gqa_merge_gate_to_nvfp4_kernel<true, 8>
                                          : gqa_merge_gate_to_nvfp4_kernel<true>;
+            if (batch_size > 1 && total_q_rows == batch_size * 16 &&
+                (num_splits == 4 || num_splits == 8)) {
+                mgrid.y = 8;  // 4 heads per block
+                merge = num_splits == 4 ? gqa_merge_gate_vec4_kernel<4> : gqa_merge_gate_vec4_kernel<8>;
+            }
             merge<<<mgrid, 128, 0, stream>>>(
                 partial_o, partial_m, partial_l,
                 reinterpret_cast<const __nv_bfloat16*>(qgkv_bf16),

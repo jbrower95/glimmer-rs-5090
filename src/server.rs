@@ -6,6 +6,7 @@ use crate::chat::{
 };
 use crate::dflash::{DFLASH_BLOCK, DFlashDrafter, Proposal, TREE_ROWS, TreeEnd};
 use crate::engine::{GlimmerEngine, PrecisionMode};
+use crate::sampling::Sampling;
 use crate::tokenizer::{BpeTokenizer, StreamDetokenizer};
 use axum::Router;
 use axum::extract::State;
@@ -114,10 +115,12 @@ enum StreamMsg {
 }
 
 struct GenRequest {
+    sampling: Sampling,
     prompt_ids: Vec<i32>,
     max_tokens: usize,
     stop_strings: Vec<String>,
     tools: Vec<JsonValue>,
+    forced: Option<String>,
     parse_chat: bool,
     answer_tree: bool,
     retry_draft: bool,
@@ -287,6 +290,9 @@ impl ActiveReq {
         if self.finished.is_some() {
             return;
         }
+        // An EOT/EOS or stop string can coincide with the last allowed token.
+        // A budget hit wins, even when a complete invoke preceded it.
+        let mut truncated = reason == "length" || self.generated_count >= self.req.max_tokens;
         let tail = self.detok.flush_lossy();
         if self.req.parse_chat {
             if !tail.is_empty() {
@@ -297,7 +303,9 @@ impl ActiveReq {
                     let _ = self.req.tx.send(StreamMsg::Event(ev));
                 }
             }
-            for ev in self.parser.finish() {
+            let (events, incomplete) = self.parser.finish(truncated);
+            truncated |= incomplete;
+            for ev in events {
                 if let ParseEvent::ToolCall(_) = &ev {
                     self.has_tool_calls = true;
                 }
@@ -307,7 +315,9 @@ impl ActiveReq {
             let _ = self.req.tx.send(StreamMsg::RawText(tail));
         }
 
-        let final_reason = if reason == "stop" && self.has_tool_calls {
+        let final_reason = if truncated {
+            "length".to_string()
+        } else if reason == "stop" && self.has_tool_calls {
             "tool_calls".to_string()
         } else {
             reason.to_string()
@@ -558,6 +568,7 @@ fn engine_worker_loop(
                     delta,
                     reuse_len,
                     PrecisionMode::FullW4A4,
+                    req.sampling,
                 );
                 let prompt_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -587,7 +598,10 @@ fn engine_worker_loop(
 
                 let cur_pos = req.prompt_ids.len();
                 let prompt_n = delta.len();
-                let parser = GlimmerParser::new(&req.tools);
+                let mut parser = GlimmerParser::new(&req.tools);
+                if let Some(prefix) = req.forced.as_deref() {
+                    parser.prime(prefix);
+                }
                 let detok = StreamDetokenizer::new(&tok, req.parse_chat);
                 let checkpoint_enabled = cfg.verification_cache
                     && req.verification_cache
@@ -700,6 +714,7 @@ fn engine_worker_loop(
             proposal,
             active[0].req.max_tokens.saturating_sub(active[0].generated_count),
             checkpoint_window,
+            &active.iter().map(|a| a.req.sampling).collect::<Vec<_>>(),
         );
         if checkpoint_hit {
             active[0].checkpoint_hits += 1;
@@ -766,6 +781,7 @@ fn engine_worker_loop(
                     &delta,
                     a.cur_pos,
                     PrecisionMode::FullW4A4,
+                    a.req.sampling,
                 );
                 a.budget = Some(BudgetTiming {
                     windows_before: a.windows,
@@ -1189,7 +1205,7 @@ fn extract_stop_strings(req: &JsonValue) -> Vec<String> {
 fn render_openai_prompt(
     st: &AppState,
     req: &JsonValue,
-) -> Result<(String, Vec<JsonValue>), String> {
+) -> Result<(String, Vec<JsonValue>, Option<String>), String> {
     let messages = req
         .get("messages")
         .and_then(|v| v.as_array())
@@ -1224,7 +1240,7 @@ fn render_openai_prompt(
         true,
         forced.as_deref(),
     )?;
-    Ok((prompt, tools))
+    Ok((prompt, tools, forced))
 }
 
 async fn handle_apply_template(
@@ -1232,7 +1248,7 @@ async fn handle_apply_template(
     Json(req): Json<JsonValue>,
 ) -> Response {
     match render_openai_prompt(&st, &req) {
-        Ok((prompt, _)) => (StatusCode::OK, Json(json!({ "prompt": prompt }))).into_response(),
+        Ok((prompt, _, _)) => (StatusCode::OK, Json(json!({ "prompt": prompt }))).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
@@ -1276,7 +1292,7 @@ async fn handle_mesh_count_tokens(
     let ctx_len = st.cfg.slots * st.cfg.slot_global_ctx;
     let prompt = if req.get("messages").is_some() {
         match render_openai_prompt(&st, &req) {
-            Ok((p, _)) => p,
+            Ok((p, _, _)) => p,
             Err(e) => {
                 return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
             }
@@ -1323,7 +1339,7 @@ async fn handle_chat_completions(
     State(st): State<Arc<AppState>>,
     Json(req): Json<JsonValue>,
 ) -> Response {
-    let (prompt, tools) = match render_openai_prompt(&st, &req) {
+    let (prompt, tools, forced) = match render_openai_prompt(&st, &req) {
         Ok(x) => x,
         Err(e) => {
             return (
@@ -1349,13 +1365,20 @@ async fn handle_chat_completions(
         .unwrap_or(true);
     let stop_strings = extract_stop_strings(&req);
     let prompt_len = prompt_ids.len();
+    let sampling = match Sampling::parse(&req, prompt_len) {
+        Ok(opts) => opts,
+        Err(e) => return (StatusCode::BAD_REQUEST,
+            Json(json!({"error":{"type":"invalid_request_error","message":e}}))).into_response(),
+    };
 
     let (tx, mut rx) = mpsc::unbounded_channel::<StreamMsg>();
     let gen_req = GenRequest {
+        sampling,
         prompt_ids,
         max_tokens,
         stop_strings,
         tools,
+        forced,
         parse_chat: true,
         verification_cache: req
             .get("verification_cache")
@@ -1633,15 +1656,22 @@ async fn handle_completions(
     let stream = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let stop_strings = extract_stop_strings(&req);
     let prompt_len = prompt_ids.len();
+    let sampling = match Sampling::parse(&req, prompt_len) {
+        Ok(opts) => opts,
+        Err(e) => return (StatusCode::BAD_REQUEST,
+            Json(json!({"error":{"type":"invalid_request_error","message":e}}))).into_response(),
+    };
 
     let (tx, mut rx) = mpsc::unbounded_channel::<StreamMsg>();
     if st
         .cmd_tx
         .send(EngineCmd::Generate(GenRequest {
+            sampling,
             prompt_ids,
             max_tokens,
             stop_strings,
             tools: Vec::new(),
+            forced: None,
             parse_chat: false,
             answer_tree: false,
             retry_draft: false,
@@ -1871,7 +1901,7 @@ async fn handle_anthropic_count_tokens(
 ) -> Response {
     let oai = anthropic_to_openai_req(&req);
     match render_openai_prompt(&st, &oai) {
-        Ok((prompt, _)) => {
+        Ok((prompt, _, _)) => {
             let n = st.tok.encode(&prompt).len();
             (StatusCode::OK, Json(json!({ "input_tokens": n }))).into_response()
         }
@@ -1884,12 +1914,17 @@ async fn handle_anthropic_messages(
     Json(req): Json<JsonValue>,
 ) -> Response {
     let oai = anthropic_to_openai_req(&req);
-    let (prompt, tools) = match render_openai_prompt(&st, &oai) {
+    let (prompt, tools, forced) = match render_openai_prompt(&st, &oai) {
         Ok(x) => x,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     };
     let prompt_ids = st.tok.encode(&prompt);
     let prompt_len = prompt_ids.len();
+    let sampling = match Sampling::parse(&req, prompt_len) {
+        Ok(opts) => opts,
+        Err(e) => return (StatusCode::BAD_REQUEST,
+            Json(json!({"error":{"type":"invalid_request_error","message":e}}))).into_response(),
+    };
     let max_tokens = req
         .get("max_tokens")
         .and_then(|v| v.as_u64())
@@ -1901,10 +1936,12 @@ async fn handle_anthropic_messages(
     if st
         .cmd_tx
         .send(EngineCmd::Generate(GenRequest {
+            sampling,
             prompt_ids,
             max_tokens,
             stop_strings,
             tools,
+            forced,
             parse_chat: true,
             verification_cache: req
                 .get("verification_cache")

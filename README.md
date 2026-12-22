@@ -244,6 +244,52 @@ reasoning to the answer at the first decode window crossing half the
 output budget if the model is still reasoning. This applies to chat
 without tools. The control tokens count toward the original output limit.
 
+#### Sampling
+
+The serving endpoints use the [Meta NVFP4 generation settings](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4/blob/main/generation_config.json)
+when sampling fields are omitted. Set these fields at the top level of each request.
+
+| Field | Default | Behavior |
+|---|---:|---|
+| `temperature` | 1.0 | Zero selects the original greedy path. |
+| `top_k` | 64 | Keep the best K tokens. Use 0 or −1 for the whole vocabulary. |
+| `top_p` | 0.95 | Keep the smallest prefix reaching this mass, including the crossing token. |
+| `min_p` | 0 | Optional minimum weight relative to the best token, before nucleus filtering. |
+| `seed` | random per request | Optional 64-bit integer. |
+
+For the greedy benchmarks above, explicitly send `"temperature": 0`.
+The CLI benchmarks remain greedy. Penalty fields are unsupported.
+Top-k 1 and top-p 0 also select greedy decoding.
+
+The target model samples after logit scaling and softcapping. Filtering
+excludes padded vocabulary entries and breaks exact logit ties by token ID.
+The draw counter follows the generated position, including any forced
+answer header. Rejected draft rows and other clients do not advance it.
+Each DFlash draft token must match the target draw for the corresponding
+prefix. Both linear and tree verification commit a single path and the
+next target prediction. Sampling may reduce draft acceptance and throughput.
+A fixed seed repeats the draws, though rounding can change logits under
+different batching, prefix cache and attention layouts.
+
+For batches in which every sampled lane uses top-k at most 64, the GPU
+keeps the best 64 tokens in each 4,096-token tile and merges those lists
+with a second stable sort. Any sampled lane requesting a wider or
+unbounded distribution selects the original full sort for the batch.
+Greedy lanes keep their argmax result. The CUDA graph cache distinguishes
+all three modes. Both sampling paths share the filter, RNG and workspace.
+
+The GPU test compares a captured graph to a CPU reference using synthetic
+logits. The HTTP test needs an idle server on port 8090.
+
+```bash
+nvcc -O3 -std=c++20 -arch=sm_120a --use_fast_math --expt-relaxed-constexpr \
+  -I"$CUDA_HOME/include/cccl" tests/sampling.cu -o target/check-sampling
+./target/check-sampling
+python3 tests/serve_sampling.py
+```
+
+#### Draft verification
+
 Both linear and 32-row tree drafters use raw unnormalized token embeddings
 (`glimmer_draft_embed`), matching Muse-Glimmer's DFlash2 training recipe, while
 the target model retains embedding RMSNorm.
@@ -317,6 +363,36 @@ leaves ordinary prompt KV reuse and the separate opt-in retry setting
 unchanged. Mesh repeats its speed prompt. Report fresh and warm rates separately
 when interpreting its average, since different prompts usually see no hits.
 
+### Tool-loop regression checks
+
+Run `python3 tests/tool_loops.py` for offline scoring tests. With a local
+server on port 8090, `python3 tests/tool_history.py` checks rendering,
+including 108 turns with 216 out-of-order read results and a changed last
+result. Rendering uses no GPU generation.
+
+For a bounded behavioral comparison on an idle GPU, run
+
+```bash
+python3 tests/tool_loops.py --live --compare --seeds 137 383 > tool-loops.jsonl
+```
+
+Each synthetic Swift history starts with successful repeated inspections.
+The probes cover one read, paired reads, grep, sed and alternating commands
+with either full results or shortened excerpts. For each case they try greedy
+decoding and one sampled run per seed at high reasoning effort. The comparison
+alternates which variant runs first. The warning variant adds a simulated
+runner reminder to the last result. Use `--notice` for that variant alone
+or omit both flags for the baseline alone.
+
+The harness never runs commands or edits files. It accepts only one
+structured request for the exact edit. A retry followed by that request
+counts as recovery. Three more consecutive turns containing only previously
+successful inspections count as a loop, even with fresh call IDs. A different
+query stops the replay and is reported separately. The live probe exits
+nonzero if any tested case misses the edit, including the baseline. Keep
+this diagnostic separate from deterministic CI. In production, the caller
+owns the retry limit and verification of actual file changes.
+
 ### Optional retry drafts
 
 For repeated chat requests, set `"retry_draft": true` on both the first
@@ -350,6 +426,14 @@ nvcc -O3 -std=c++20 -arch=sm_120a --use_fast_math --expt-relaxed-constexpr \
 nvcc -O3 -std=c++20 -arch=sm_120a --use_fast_math --expt-relaxed-constexpr \
   tests/nvfp4_rows.cu -o target/check-nvfp4-rows
 ./target/check-nvfp4-rows
+
+nvcc -O3 -std=c++20 -arch=sm_120a --use_fast_math --expt-relaxed-constexpr \
+  tests/attention_decode.cu -o target/check-attention
+./target/check-attention
+
+nvcc -O3 -std=c++20 -arch=sm_120a --use_fast_math --expt-relaxed-constexpr \
+  tests/projection_rows.cu cuda/nvfp4_m16_tc.cu -lcublasLt -o target/check-projections
+./target/check-projections
 ```
 
 Use this backend block in the Mesh configuration and keep clients pointed
