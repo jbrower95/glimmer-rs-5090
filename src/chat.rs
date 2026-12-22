@@ -246,14 +246,16 @@ enum ParserState {
     Call,
 }
 
-/// Exact Rust port of Muse-Glimmer's streaming GlimmerParser (reasoning `to=self`, `user`, `commentary`, `<atem:function_calls>`)
+/// Stream text, but commit all calls together only after a clean turn boundary.
 pub struct GlimmerParser {
     state: ParserState,
     buf: String,
     recipient: String,
     tool_props: HashMap<String, HashMap<String, String>>, // tool_name -> (param_name -> json_schema_type)
     has_tools: bool,
-    call_counter: usize,
+    required: HashMap<String, Vec<String>>,
+    pending: Vec<ParseEvent>,
+    incomplete: bool,
 }
 
 fn unescape_attr(s: &str) -> String {
@@ -307,6 +309,7 @@ fn param_re() -> &'static Regex {
 impl GlimmerParser {
     pub fn new(tools: &[JsonValue]) -> Self {
         let mut tool_props: HashMap<String, HashMap<String, String>> = HashMap::new();
+        let mut required = HashMap::new();
         for t in tools {
             let fn_obj = t.get("function").unwrap_or(t);
             if let Some(name) = fn_obj.get("name").and_then(|v| v.as_str()) {
@@ -322,6 +325,18 @@ impl GlimmerParser {
                         }
                     }
                 }
+                if let Some(keys) = fn_obj
+                    .pointer("/parameters/required")
+                    .and_then(JsonValue::as_array)
+                {
+                    required.insert(
+                        name.to_owned(),
+                        keys.iter()
+                            .filter_map(JsonValue::as_str)
+                            .map(str::to_owned)
+                            .collect(),
+                    );
+                }
                 tool_props.insert(name.to_string(), props);
             }
         }
@@ -332,8 +347,17 @@ impl GlimmerParser {
             recipient: String::new(),
             tool_props,
             has_tools,
-            call_counter: 0,
+            required,
+            pending: Vec::new(),
+            incomplete: false,
         }
+    }
+
+    // Named tool_choice prefills part of the call in the prompt. The parser
+    // must see that same prefix, without charging it to completion usage.
+    pub fn prime(&mut self, forced: &str) {
+        let prefix = forced.replace("<|message|>", &M_MESSAGE.to_string());
+        self.feed(&prefix);
     }
 
     pub fn is_reasoning(&self) -> bool {
@@ -347,7 +371,7 @@ impl GlimmerParser {
             let more = match self.state {
                 ParserState::Header => self.step_header(&mut out),
                 ParserState::Reasoning | ParserState::Content => self.step_text(&mut out),
-                ParserState::Call => self.step_call(&mut out),
+                ParserState::Call => self.step_call(),
             };
             if !more {
                 break;
@@ -356,12 +380,12 @@ impl GlimmerParser {
         out
     }
 
-    pub fn finish(&mut self) -> Vec<ParseEvent> {
+    pub fn finish(&mut self, truncated: bool) -> (Vec<ParseEvent>, bool) {
         let mut out = Vec::new();
         match self.state {
             ParserState::Call => {
                 let body = std::mem::take(&mut self.buf);
-                self.emit_calls(&mut out, &body);
+                self.stage_calls(&body);
             }
             ParserState::Reasoning => {
                 if !self.buf.is_empty() {
@@ -370,7 +394,8 @@ impl GlimmerParser {
             }
             ParserState::Content => {
                 if !self.buf.is_empty() {
-                    out.push(ParseEvent::Content(std::mem::take(&mut self.buf)));
+                    let tail = std::mem::take(&mut self.buf);
+                    self.emit_content(&mut out, tail);
                 }
             }
             ParserState::Header => {
@@ -381,14 +406,35 @@ impl GlimmerParser {
                     && !trimmed.starts_with("to=")
                     && !trimmed.starts_with("assistant")
                 {
-                    out.push(ParseEvent::Content(
-                        b.trim_start_matches(M_START).to_string(),
-                    ));
+                    self.emit_content(&mut out, b.trim_start_matches(M_START).to_string());
+                } else if self.has_tools
+                    && trimmed
+                        .strip_prefix("assistant")
+                        .unwrap_or(trimmed)
+                        .trim_start()
+                        .starts_with("to=")
+                {
+                    self.incomplete = true;
                 }
             }
         }
         self.buf.clear();
-        out
+        if !truncated && !self.incomplete {
+            out.append(&mut self.pending);
+        }
+        self.pending.clear();
+        (out, self.incomplete)
+    }
+
+    // Malformed frames can fall back to Header or Content. Never interpret
+    // user-facing markup as a call, or forward an orphaned tool payload.
+    fn emit_content(&mut self, out: &mut Vec<ParseEvent>, text: String) {
+        if self.has_tools && (text.contains("<atem:") || text.contains("</atem:")) {
+            self.incomplete = true;
+        }
+        if !self.incomplete && !text.is_empty() {
+            out.push(ParseEvent::Content(text));
+        }
     }
 
     fn step_header(&mut self, _out: &mut Vec<ParseEvent>) -> bool {
@@ -455,7 +501,7 @@ impl GlimmerParser {
                 if is_reasoning {
                     out.push(ParseEvent::Reasoning(s));
                 } else {
-                    out.push(ParseEvent::Content(s));
+                    self.emit_content(out, s);
                 }
             }
             self.buf.drain(..idx + consume);
@@ -463,59 +509,212 @@ impl GlimmerParser {
             return true;
         }
         if !self.buf.is_empty() {
-            let s = std::mem::take(&mut self.buf);
             if is_reasoning {
-                out.push(ParseEvent::Reasoning(s));
+                out.push(ParseEvent::Reasoning(std::mem::take(&mut self.buf)));
             } else {
-                out.push(ParseEvent::Content(s));
+                // Keep possible split tag prefixes until the next token.
+                let keep = self
+                    .buf
+                    .rfind('<')
+                    .map(|i| &self.buf[i..])
+                    .filter(|tail| {
+                        self.has_tools
+                            && ["<atem:", "</atem:"]
+                                .iter()
+                                .any(|tag| tag.starts_with(*tail) && *tag != *tail)
+                    })
+                    .map_or(0, str::len);
+                let text = self.buf.drain(..self.buf.len() - keep).collect();
+                self.emit_content(out, text);
             }
         }
         false
     }
 
-    fn step_call(&mut self, out: &mut Vec<ParseEvent>) -> bool {
+    fn step_call(&mut self) -> bool {
         let Some((idx, consume)) = self.find_end() else {
             return false;
         };
         let body = self.buf[..idx].to_string();
         self.buf.drain(..idx + consume);
-        self.emit_calls(out, &body);
+        self.stage_calls(&body);
         self.state = ParserState::Header;
         true
     }
 
-    fn emit_calls(&mut self, out: &mut Vec<ParseEvent>, body: &str) {
-        let mut found = 0usize;
-        for cap in invoke_re().captures_iter(body) {
-            let m = cap.get(0).unwrap();
-            let Some(rel_end) = body[m.end()..].find("</atem:invoke>") else {
-                break;
-            };
-            let name = unescape_attr(cap.get(1).unwrap().as_str());
-            let inner = &body[m.end()..m.end() + rel_end];
-            let props = self.tool_props.get(&name);
+    fn stage_calls(&mut self, body: &str) {
+        if self.parse_calls(body).is_none() {
+            self.incomplete = true;
+        }
+    }
+
+    // Require complete envelopes, invokes and parameters. A regex match
+    // for one closed invoke is insufficient if a second one was cut off.
+    fn parse_calls(&mut self, body: &str) -> Option<()> {
+        let mut rest = body
+            .trim()
+            .strip_prefix("<atem:function_calls>")?
+            .strip_suffix("</atem:function_calls>")?
+            .trim();
+        if rest.is_empty() {
+            return None;
+        }
+        while !rest.is_empty() {
+            let cap = invoke_re().captures(rest)?;
+            let m = cap.get(0)?;
+            if m.start() != 0 {
+                return None;
+            }
+            let name = unescape_attr(cap.get(1)?.as_str());
+            let props = self.tool_props.get(&name)?;
+            let (inner, tail) = rest[m.end()..].split_once("</atem:invoke>")?;
             let mut args = Map::new();
+            let mut offset = 0;
             for pc in param_re().captures_iter(inner) {
-                let k = unescape_attr(pc.get(1).unwrap().as_str());
-                let v = pc.get(2).unwrap().as_str();
-                let ty = props.and_then(|p| p.get(&k)).map(|s| s.as_str());
+                let matched = pc.get(0)?;
+                if !inner[offset..matched.start()].trim().is_empty() {
+                    return None;
+                }
+                offset = matched.end();
+                let k = unescape_attr(pc.get(1)?.as_str());
+                let v = pc.get(2)?.as_str();
+                if args.contains_key(&k) || v.contains("<atem:parameter") {
+                    return None;
+                }
+                let ty = props.get(&k).map(String::as_str);
                 args.insert(k, decode_param(v, ty));
             }
-            self.call_counter += 1;
+            if !inner[offset..].trim().is_empty()
+                || self
+                    .required
+                    .get(&name)
+                    .is_some_and(|keys| keys.iter().any(|k| !args.contains_key(k)))
+            {
+                return None;
+            }
             let id = format!(
                 "call_{}_{}",
                 &uuid::Uuid::new_v4().simple().to_string()[..12],
-                self.call_counter
+                self.pending.len() + 1
             );
-            out.push(ParseEvent::ToolCall(ParsedToolCall {
+            self.pending.push(ParseEvent::ToolCall(ParsedToolCall {
                 id,
                 name,
                 arguments: JsonValue::Object(args),
             }));
-            found += 1;
+            rest = tail.trim_start();
         }
-        if found == 0 && !body.is_empty() {
-            out.push(ParseEvent::Content(body.to_string()));
+        Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const OPEN: &str = "<atem:function_calls>\n<atem:invoke name=\"write\">\n";
+    const BODY: &str = "<atem:parameter name=\"path\">probe.txt</atem:parameter>\n<atem:parameter name=\"content\">  π \"x\" &amp;\n</atem:parameter>";
+    const END: &str = "\n</atem:invoke>\n</atem:function_calls>";
+
+    fn parser() -> GlimmerParser {
+        GlimmerParser::new(&[json!({"function":{"name":"write","parameters":{
+            "properties":{"path":{"type":"string"},"content":{"type":"string"}},
+            "required":["path","content"]
+        }}})])
+    }
+
+    #[test]
+    fn incomplete_call_never_becomes_content_or_a_call() {
+        let full = format!("{OPEN}{BODY}{END}");
+        for (i, _) in full.char_indices() {
+            for truncated in [true, false] {
+                let mut p = parser();
+                assert!(
+                    p.feed(&format!(" to=write{M_MESSAGE}{}", &full[..i]))
+                        .is_empty()
+                );
+                let (events, invalid) = p.finish(truncated);
+                assert!(invalid && events.is_empty(), "cut at {i}");
+            }
         }
+    }
+
+    #[test]
+    fn only_commit_complete_turns() {
+        let frame = format!(" to=write{M_MESSAGE}{OPEN}{BODY}{END}{M_EOM}");
+        for truncated in [true, false] {
+            let mut p = parser();
+            assert!(p.feed(&frame).is_empty());
+            assert!(p.feed(&format!("{M_START}assistant{frame}")).is_empty());
+            let (events, invalid) = p.finish(truncated);
+            assert!(!invalid);
+            if truncated {
+                assert!(events.is_empty());
+                continue;
+            }
+            let [ParseEvent::ToolCall(a), ParseEvent::ToolCall(b)] = &events[..] else {
+                panic!()
+            };
+            assert_ne!(a.id, b.id);
+            assert_eq!(
+                a.arguments,
+                json!({"path":"probe.txt","content":"  π \"x\" &amp;\n"})
+            );
+            assert_eq!(a.arguments, b.arguments);
+        }
+        let mut p = parser();
+        assert!(
+            p.feed(&format!(
+                "{frame}{M_START}assistant to=write{M_MESSAGE}{OPEN}"
+            ))
+            .is_empty()
+        );
+        let (events, invalid) = p.finish(false);
+        assert!(events.is_empty() && invalid);
+    }
+
+    #[test]
+    fn forced_prefix_preserves_parameters_exactly_once() {
+        let mut p = parser();
+        p.prime(&format!(" to=write<|message|>{OPEN}"));
+        assert!(p.feed(&format!("{BODY}{END}")).is_empty());
+        let (events, invalid) = p.finish(false);
+        assert!(!invalid);
+        assert!(
+            matches!(events.as_slice(), [ParseEvent::ToolCall(t)] if t.arguments["path"]=="probe.txt")
+        );
+    }
+
+    #[test]
+    fn malformed_frames_and_orphan_tags_fail_closed() {
+        for text in [
+            format!(" to=write{M_MESSAGE}{OPEN}{END}"),
+            format!(" to=write{M_MESSAGE}{OPEN}{BODY}<atem:parameter{END}"),
+            format!(" to=user{M_MESSAGE}{BODY}"),
+            BODY.repeat(8),
+        ] {
+            let mut p = parser();
+            for c in text.chars() {
+                assert!(p.feed(&c.to_string()).is_empty());
+            }
+            let (events, invalid) = p.finish(false);
+            assert!(events.is_empty() && invalid);
+        }
+    }
+
+    #[test]
+    fn ordinary_code_still_streams() {
+        let mut p = parser();
+        let mut text = String::new();
+        for c in format!(" to=user{M_MESSAGE}if x < y && a<b {{ println!(\"<a>\"); }}").chars() {
+            for e in p.feed(&c.to_string()) {
+                if let ParseEvent::Content(s) = e {
+                    text.push_str(&s);
+                }
+            }
+        }
+        assert_eq!(text, "if x < y && a<b { println!(\"<a>\"); }");
+        assert!(!p.finish(false).1);
     }
 }
