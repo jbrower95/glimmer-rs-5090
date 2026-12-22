@@ -5,6 +5,7 @@ mod cuda_ffi;
 mod dflash;
 mod engine;
 mod ram_cache;
+mod sampling;
 mod server;
 mod tokenizer;
 

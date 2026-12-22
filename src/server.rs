@@ -6,6 +6,7 @@ use crate::chat::{
 };
 use crate::dflash::{DFLASH_BLOCK, DFlashDrafter, Proposal, TREE_ROWS, TreeEnd};
 use crate::engine::{GlimmerEngine, PrecisionMode};
+use crate::sampling::Sampling;
 use crate::tokenizer::{BpeTokenizer, StreamDetokenizer};
 use axum::Router;
 use axum::extract::State;
@@ -114,6 +115,7 @@ enum StreamMsg {
 }
 
 struct GenRequest {
+    sampling: Sampling,
     prompt_ids: Vec<i32>,
     max_tokens: usize,
     stop_strings: Vec<String>,
@@ -566,6 +568,7 @@ fn engine_worker_loop(
                     delta,
                     reuse_len,
                     PrecisionMode::FullW4A4,
+                    req.sampling,
                 );
                 let prompt_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -711,6 +714,7 @@ fn engine_worker_loop(
             proposal,
             active[0].req.max_tokens.saturating_sub(active[0].generated_count),
             checkpoint_window,
+            &active.iter().map(|a| a.req.sampling).collect::<Vec<_>>(),
         );
         if checkpoint_hit {
             active[0].checkpoint_hits += 1;
@@ -777,6 +781,7 @@ fn engine_worker_loop(
                     &delta,
                     a.cur_pos,
                     PrecisionMode::FullW4A4,
+                    a.req.sampling,
                 );
                 a.budget = Some(BudgetTiming {
                     windows_before: a.windows,
@@ -1360,9 +1365,15 @@ async fn handle_chat_completions(
         .unwrap_or(true);
     let stop_strings = extract_stop_strings(&req);
     let prompt_len = prompt_ids.len();
+    let sampling = match Sampling::parse(&req, prompt_len) {
+        Ok(opts) => opts,
+        Err(e) => return (StatusCode::BAD_REQUEST,
+            Json(json!({"error":{"type":"invalid_request_error","message":e}}))).into_response(),
+    };
 
     let (tx, mut rx) = mpsc::unbounded_channel::<StreamMsg>();
     let gen_req = GenRequest {
+        sampling,
         prompt_ids,
         max_tokens,
         stop_strings,
@@ -1645,11 +1656,17 @@ async fn handle_completions(
     let stream = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let stop_strings = extract_stop_strings(&req);
     let prompt_len = prompt_ids.len();
+    let sampling = match Sampling::parse(&req, prompt_len) {
+        Ok(opts) => opts,
+        Err(e) => return (StatusCode::BAD_REQUEST,
+            Json(json!({"error":{"type":"invalid_request_error","message":e}}))).into_response(),
+    };
 
     let (tx, mut rx) = mpsc::unbounded_channel::<StreamMsg>();
     if st
         .cmd_tx
         .send(EngineCmd::Generate(GenRequest {
+            sampling,
             prompt_ids,
             max_tokens,
             stop_strings,
@@ -1903,6 +1920,11 @@ async fn handle_anthropic_messages(
     };
     let prompt_ids = st.tok.encode(&prompt);
     let prompt_len = prompt_ids.len();
+    let sampling = match Sampling::parse(&req, prompt_len) {
+        Ok(opts) => opts,
+        Err(e) => return (StatusCode::BAD_REQUEST,
+            Json(json!({"error":{"type":"invalid_request_error","message":e}}))).into_response(),
+    };
     let max_tokens = req
         .get("max_tokens")
         .and_then(|v| v.as_u64())
@@ -1914,6 +1936,7 @@ async fn handle_anthropic_messages(
     if st
         .cmd_tx
         .send(EngineCmd::Generate(GenRequest {
+            sampling,
             prompt_ids,
             max_tokens,
             stop_strings,

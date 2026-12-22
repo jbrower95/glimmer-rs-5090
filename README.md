@@ -244,6 +244,45 @@ reasoning to the answer at the first decode window crossing half the
 output budget if the model is still reasoning. This applies to chat
 without tools. The control tokens count toward the original output limit.
 
+#### Sampling
+
+The serving endpoints use the [Meta NVFP4 generation settings](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4/blob/main/generation_config.json)
+when sampling fields are omitted. Set these fields at the top level of each request.
+
+| Field | Default | Behavior |
+|---|---:|---|
+| `temperature` | 1.0 | Zero selects the original greedy path. |
+| `top_k` | 64 | Keep the best K tokens. Use 0 or −1 for the whole vocabulary. |
+| `top_p` | 0.95 | Keep the smallest prefix reaching this mass, including the crossing token. |
+| `min_p` | 0 | Optional minimum weight relative to the best token, before nucleus filtering. |
+| `seed` | random per request | Optional 64-bit integer. |
+
+For the greedy benchmarks above, explicitly send `"temperature": 0`.
+The CLI benchmarks remain greedy. Penalty fields are unsupported.
+Top-k 1 and top-p 0 also select greedy decoding.
+
+The target model samples after logit scaling and softcapping. Filtering
+excludes padded vocabulary entries and breaks exact logit ties by token ID.
+The draw counter follows the generated position, including any forced
+answer header. Rejected draft rows and other clients do not advance it.
+Each DFlash draft token must match the target draw for the corresponding
+prefix. Both linear and tree verification commit a single path and the
+next target prediction. Sampling may reduce draft acceptance and throughput.
+A fixed seed repeats the draws, though rounding can change logits under
+different batching, prefix cache and attention layouts.
+
+The GPU test compares a captured graph to a CPU reference using synthetic
+logits. The HTTP test needs an idle server on port 8090.
+
+```bash
+nvcc -O3 -std=c++20 -arch=sm_120a --use_fast_math --expt-relaxed-constexpr \
+  -I"$CUDA_HOME/include/cccl" tests/sampling.cu -o target/check-sampling
+./target/check-sampling
+python3 tests/serve_sampling.py
+```
+
+#### Draft verification
+
 Both linear and 32-row tree drafters use raw unnormalized token embeddings
 (`glimmer_draft_embed`), matching Muse-Glimmer's DFlash2 training recipe, while
 the target model retains embedding RMSNorm.

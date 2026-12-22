@@ -52,6 +52,7 @@ fn main() {
         "cuda/nvfp4_m16_tc.cu",
         "cuda/nvfp4_gemv.cu",
         "cuda/quant_norm.cu",
+        "cuda/sampling.cu",
         "cuda/attention.cu",
         "cuda/dflash2.cu",
     ];
@@ -82,6 +83,8 @@ fn main() {
                 "-fPIC,-O3",
                 "-I",
                 cu_inc.to_str().unwrap(),
+                "-I",
+                cuda_home.join("include/cccl").to_str().unwrap(),
                 "-I",
                 "cuda",
                 "-c",

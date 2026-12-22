@@ -687,3 +687,12 @@ impl Drop for DevBuf {
         }
     }
 }
+
+unsafe extern "C" {
+    pub fn glimmer_sampling_bytes(stride: i32) -> usize;
+    pub fn glimmer_sample(
+        logits: *const c_void, out: *mut i32, rows: i32, vocab: i32, stride: i32,
+        mult: f32, cap: f32, params: *const c_void, positions: *const i32,
+        per_seq: i32, scratch: *mut c_void, bytes: usize, stream: CudaStream,
+    ) -> i32;
+}
