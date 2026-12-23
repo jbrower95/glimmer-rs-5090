@@ -363,6 +363,16 @@ leaves ordinary prompt KV reuse and the separate opt-in retry setting
 unchanged. Mesh repeats its speed prompt. Report fresh and warm rates separately
 when interpreting its average, since different prompts usually see no hits.
 
+### Serving regression checks
+
+Run `cargo test --release --locked` for the allocator, stop matching and tool policy tests.
+To exercise the full GPU server, run `python3 tests/serve_regressions.py -v` on
+an idle instance at `127.0.0.1:8090` configured with 16 slots of 65,536 tokens each.
+The suite changes the prompt cache. It checks reuse after appending a generated
+token and after overwriting part of a 66k-token prompt. It also checks split
+and within-token stops, Messages tool choice, streaming event order and
+truncated tool input. The tests inspect generated calls without executing them.
+
 ### Attention retrieval regression
 
 Run `python3 tests/attention_retrieval.py` to check the fixtures and scorer offline.

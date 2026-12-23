@@ -109,6 +109,7 @@ enum StreamMsg {
     RawText(String),
     Done {
         finish_reason: String,
+        stop_sequence: Option<String>,
         timings: GenTimings,
     },
     Error(String),
@@ -172,10 +173,62 @@ fn unix_now() -> u64 {
 
 #[derive(Default)]
 struct SlotCache {
+    // Only a base slot owns the prefix stored across this many slots.
+    span: usize,
     tokens: Vec<i32>,
     hot_prefix: usize,
     allow_retry: bool,
     in_use: bool,
+}
+
+// Retain only text that could still be the start of a stop sequence.
+// Match UTF-8 text after detokenization, never hidden reasoning or tool input.
+#[derive(Default)]
+struct StopBuffer {
+    pending: String,
+    matched: Option<String>,
+}
+
+impl StopBuffer {
+    fn push(&mut self, text: String, stops: &[String]) -> String {
+        if self.matched.is_some() {
+            return String::new();
+        }
+        if stops.is_empty() {
+            return text;
+        }
+        let mut buf = if self.pending.is_empty() {
+            text
+        } else {
+            self.pending.push_str(&text);
+            std::mem::take(&mut self.pending)
+        };
+        let mut keep = 0;
+        let mut first = None;
+        for stop in stops.iter().filter(|s| !s.is_empty()) {
+            if let Some(at) = buf.find(stop.as_str()) {
+                if first.is_none_or(|pos| at < pos) {
+                    first = Some(at);
+                    self.matched = Some(stop.clone());
+                }
+            } else if first.is_none() {
+                let max = buf.len().min(stop.len() - 1);
+                for len in (keep + 1..=max).rev() {
+                    if buf.as_bytes().ends_with(&stop.as_bytes()[..len]) {
+                        keep = len;
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(at) = first {
+            buf.truncate(at);
+        } else if keep > 0 {
+            // A suffix matching a valid UTF-8 prefix starts on a character boundary.
+            self.pending = buf.split_off(buf.len() - keep);
+        }
+        buf
+    }
 }
 
 struct ActiveReq {
@@ -198,7 +251,7 @@ struct ActiveReq {
     checkpoint_enabled: bool,
     detok: StreamDetokenizer,
     parser: GlimmerParser,
-    raw_accum: String,
+    stop: StopBuffer,
     has_tool_calls: bool,
     finished: Option<String>,
 }
@@ -239,81 +292,70 @@ impl ActiveReq {
         }
 
         let piece = self.detok.push(tok, id);
-        if !piece.is_empty() {
-            if self.req.parse_chat {
-                let events = self.parser.feed(&piece);
-                for ev in events {
-                    if let ParseEvent::ToolCall(_) = &ev {
-                        self.has_tool_calls = true;
-                    }
-                    let check_text = match &ev {
-                        ParseEvent::Content(s) => Some(s.as_str()),
-                        _ => None,
-                    };
-                    if let Some(s) = check_text {
-                        self.raw_accum.push_str(s);
-                        if self.hit_stop_string() {
-                            self.finish_stream(tok, "stop");
-                            return;
-                        }
-                    }
-                    let _ = self.req.tx.send(StreamMsg::Event(ev));
-                }
-            } else {
-                self.raw_accum.push_str(&piece);
-                if self.hit_stop_string() {
-                    self.finish_stream(tok, "stop");
-                    return;
-                }
-                let _ = self.req.tx.send(StreamMsg::RawText(piece));
-            }
-        }
-
-        if self.generated_count >= self.req.max_tokens {
+        self.feed_piece(piece);
+        if self.stop.matched.is_some() {
+            self.finish_stream(tok, "stop");
+        } else if self.generated_count >= self.req.max_tokens {
             self.finish_stream(tok, "length");
         }
     }
 
-    fn hit_stop_string(&self) -> bool {
-        if self.req.stop_strings.is_empty() {
-            return false;
+    fn send_visible(&self, text: String) {
+        if !text.is_empty() {
+            let msg = if self.req.parse_chat {
+                StreamMsg::Event(ParseEvent::Content(text))
+            } else {
+                StreamMsg::RawText(text)
+            };
+            let _ = self.req.tx.send(msg);
         }
-        for s in &self.req.stop_strings {
-            if !s.is_empty() && self.raw_accum.ends_with(s.as_str()) {
-                return true;
+    }
+
+    fn send_events(&mut self, events: Vec<ParseEvent>) {
+        for ev in events {
+            if self.stop.matched.is_some() {
+                break;
+            }
+            if let ParseEvent::Content(text) = ev {
+                let visible = self.stop.push(text, &self.req.stop_strings);
+                self.send_visible(visible);
+            } else {
+                if matches!(ev, ParseEvent::ToolCall(_)) {
+                    self.has_tool_calls = true;
+                }
+                let _ = self.req.tx.send(StreamMsg::Event(ev));
             }
         }
-        false
+    }
+
+    fn feed_piece(&mut self, piece: String) {
+        if piece.is_empty() || self.stop.matched.is_some() {
+            return;
+        }
+        if self.req.parse_chat {
+            let events = self.parser.feed(&piece);
+            self.send_events(events);
+        } else {
+            let visible = self.stop.push(piece, &self.req.stop_strings);
+            self.send_visible(visible);
+        }
     }
 
     fn finish_stream(&mut self, _tok: &BpeTokenizer, reason: &str) {
         if self.finished.is_some() {
             return;
         }
-        // An EOT/EOS or stop string can coincide with the last allowed token.
-        // A budget hit wins, even when a complete invoke preceded it.
+        // A token budget hit still wins over EOS or a stop string.
         let mut truncated = reason == "length" || self.generated_count >= self.req.max_tokens;
         let tail = self.detok.flush_lossy();
-        if self.req.parse_chat {
-            if !tail.is_empty() {
-                for ev in self.parser.feed(&tail) {
-                    if let ParseEvent::ToolCall(_) = &ev {
-                        self.has_tool_calls = true;
-                    }
-                    let _ = self.req.tx.send(StreamMsg::Event(ev));
-                }
-            }
+        self.feed_piece(tail);
+        if self.req.parse_chat && self.stop.matched.is_none() {
             let (events, incomplete) = self.parser.finish(truncated);
             truncated |= incomplete;
-            for ev in events {
-                if let ParseEvent::ToolCall(_) = &ev {
-                    self.has_tool_calls = true;
-                }
-                let _ = self.req.tx.send(StreamMsg::Event(ev));
-            }
-        } else if !tail.is_empty() {
-            let _ = self.req.tx.send(StreamMsg::RawText(tail));
+            self.send_events(events);
         }
+        let unmatched = std::mem::take(&mut self.stop.pending);
+        self.send_visible(unmatched);
 
         let final_reason = if truncated {
             "length".to_string()
@@ -336,6 +378,7 @@ impl ActiveReq {
         };
         let _ = self.req.tx.send(StreamMsg::Done {
             finish_reason: final_reason.clone(),
+            stop_sequence: self.stop.matched.take(),
             timings,
         });
         self.finished = Some(final_reason);
@@ -346,11 +389,41 @@ fn common_prefix_len(a: &[i32], b: &[i32]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
 }
 
+impl SlotCache {
+    fn reusable_prefix(&self, prompt: &[i32]) -> usize {
+        let prev = self.tokens.len();
+        let matched = common_prefix_len(&self.tokens, prompt);
+        // Long histories are safe only for exact appends. The last emitted
+        // token may still be the unprocessed anchor. Replay it even when
+        // the prompt extends the entire transcript. Keep the transcript
+        // intact for retry drafts, and always prefill at least one row.
+        if prev > crate::engine::SLIDING_WINDOW && matched != prev {
+            return 0;
+        }
+        matched.min(prev.saturating_sub(1)).min(prompt.len().saturating_sub(1))
+    }
+}
+
+fn claim_slots(slots: &mut [SlotCache], base: usize, span: usize) {
+    // A free continuation slot can still back an earlier base's global
+    // KV. Invalidate that owner before any of its cells are reassigned.
+    for (i, slot) in slots[..base].iter_mut().enumerate() {
+        if i + slot.span > base {
+            debug_assert!(!slot.in_use);
+            *slot = SlotCache::default();
+        }
+    }
+    for slot in &mut slots[base + 1..base + span] {
+        *slot = SlotCache { in_use: true, ..Default::default() };
+    }
+    slots[base].in_use = true;
+    slots[base].span = span;
+}
+
 fn allocate_slots(slots: &mut [SlotCache], prompt: &[i32], span: usize) -> Option<(usize, usize)> {
     let n = slots.len();
     if span == 1 {
         // Pick free slot with longest valid prefix reuse!
-        // Sliding KV ring cap is 2048: reuse is 100% intact if prev_len <= 2048 OR lcp == prev_len (exact append).
         let mut best_slot: Option<usize> = None;
         let mut best_reuse: usize = 0;
         let mut best_empty: Option<usize> = None;
@@ -364,13 +437,7 @@ fn allocate_slots(slots: &mut [SlotCache], prompt: &[i32], span: usize) -> Optio
                 best_empty = Some(i);
             }
             let max_lcp = prompt.len().saturating_sub(1);
-            let lcp = common_prefix_len(&s.tokens, prompt).min(max_lcp);
-            let prev_len = s.tokens.len();
-            let valid_reuse = if lcp > 0 && (prev_len <= 2048 || lcp == prev_len) {
-                lcp
-            } else {
-                0
-            };
+            let valid_reuse = s.reusable_prefix(prompt);
             // Avoid evicting a repeated prompt for a different request
             // sharing just its opening. Never sacrifice a longer match
             // between occupied slots or reserve a slot against admission.
@@ -390,7 +457,7 @@ fn allocate_slots(slots: &mut [SlotCache], prompt: &[i32], span: usize) -> Optio
         let chosen = best_slot
             .or(best_empty)
             .or_else(|| slots.iter().position(|s| !s.in_use))?;
-        slots[chosen].in_use = true;
+        claim_slots(slots, chosen, 1);
         return Some((chosen, best_reuse));
     }
 
@@ -400,22 +467,8 @@ fn allocate_slots(slots: &mut [SlotCache], prompt: &[i32], span: usize) -> Optio
     }
     for base in 0..=(n - span) {
         if (base..base + span).all(|i| !slots[i].in_use) {
-            for i in base..base + span {
-                slots[i].in_use = true;
-                if i != base {
-                    slots[i].tokens.clear();
-                    slots[i].hot_prefix = 0;
-                    slots[i].allow_retry = false;
-                }
-            }
-            let prev_len = slots[base].tokens.len();
-            let max_lcp = prompt.len().saturating_sub(1);
-            let lcp = common_prefix_len(&slots[base].tokens, prompt).min(max_lcp);
-            let valid_reuse = if lcp > 0 && (prev_len <= 2048 || lcp == prev_len) {
-                lcp
-            } else {
-                0
-            };
+            let valid_reuse = slots[base].reusable_prefix(prompt);
+            claim_slots(slots, base, span);
             return Some((base, valid_reuse));
         }
     }
@@ -627,7 +680,7 @@ fn engine_worker_loop(
                     checkpoint_enabled,
                     detok,
                     parser,
-                    raw_accum: String::new(),
+                    stop: StopBuffer::default(),
                     has_tool_calls: false,
                     finished: None,
                 };
@@ -878,10 +931,7 @@ fn handle_cmd(
             }
             *gpu = None;
             for s in slots.iter_mut() {
-                s.tokens.clear();
-                s.hot_prefix = 0;
-                s.allow_retry = false;
-                s.in_use = false;
+                *s = SlotCache::default();
             }
             metrics.loaded.store(false, Ordering::SeqCst);
             metrics.asleep.store(is_sleep, Ordering::SeqCst);
@@ -1431,6 +1481,7 @@ async fn handle_chat_completions(
             StreamMsg::Done {
                 finish_reason: fr,
                 timings,
+                ..
             } => {
                 finish_reason = fr;
                 timings_opt = Some(timings);
@@ -1599,6 +1650,7 @@ fn async_stream_chat(
                 StreamMsg::Done {
                     finish_reason,
                     timings,
+                    ..
                 } => {
                     let mut final_chunk = json!({
                         "id": s.id,
@@ -1718,6 +1770,7 @@ async fn handle_completions(
                         StreamMsg::Done {
                             finish_reason,
                             timings,
+                            ..
                         } => {
                             let c = json!({
                                 "id": id, "object": "text_completion", "created": created, "model": MODEL_ID,
@@ -1754,6 +1807,7 @@ async fn handle_completions(
             StreamMsg::Done {
                 finish_reason: fr,
                 timings,
+                ..
             } => {
                 finish_reason = fr;
                 timings_opt = Some(timings);
@@ -1782,6 +1836,8 @@ async fn handle_completions(
     }
     (StatusCode::OK, Json(resp)).into_response()
 }
+
+mod messages;
 
 /// Convert Anthropic `/v1/messages` request into OpenAI-style messages + tools
 fn anthropic_to_openai_req(req: &JsonValue) -> JsonValue {
@@ -1899,7 +1955,10 @@ async fn handle_anthropic_count_tokens(
     State(st): State<Arc<AppState>>,
     Json(req): Json<JsonValue>,
 ) -> Response {
-    let oai = anthropic_to_openai_req(&req);
+    let (oai, _) = match messages::prepare(&req) {
+        Ok(prepared) => prepared,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    };
     match render_openai_prompt(&st, &oai) {
         Ok((prompt, _, _)) => {
             let n = st.tok.encode(&prompt).len();
@@ -1913,7 +1972,10 @@ async fn handle_anthropic_messages(
     State(st): State<Arc<AppState>>,
     Json(req): Json<JsonValue>,
 ) -> Response {
-    let oai = anthropic_to_openai_req(&req);
+    let (oai, policy) = match messages::prepare(&req) {
+        Ok(prepared) => prepared,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    };
     let (prompt, tools, forced) = match render_openai_prompt(&st, &oai) {
         Ok(x) => x,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
@@ -1932,7 +1994,7 @@ async fn handle_anthropic_messages(
         .unwrap_or(4096)
         .clamp(1, 65536);
     let stop_strings = extract_stop_strings(&req);
-    let (tx, mut rx) = mpsc::unbounded_channel::<StreamMsg>();
+    let (tx, rx) = mpsc::unbounded_channel::<StreamMsg>();
     if st
         .cmd_tx
         .send(EngineCmd::Generate(GenRequest {
@@ -1966,64 +2028,7 @@ async fn handle_anthropic_messages(
             .into_response();
     }
 
-    let mut content = String::new();
-    let mut reasoning = String::new();
-    let mut tool_calls = Vec::new();
-    let mut stop_reason = "end_turn".to_string();
-    let mut out_tokens = 0usize;
-    while let Some(msg) = rx.recv().await {
-        match msg {
-            StreamMsg::Event(ParseEvent::Content(s)) => content.push_str(&s),
-            StreamMsg::Event(ParseEvent::Reasoning(s)) => reasoning.push_str(&s),
-            StreamMsg::Event(ParseEvent::ToolCall(tc)) => tool_calls.push(tc),
-            StreamMsg::Done {
-                finish_reason,
-                timings,
-            } => {
-                out_tokens = timings.predicted_n;
-                stop_reason = match finish_reason.as_str() {
-                    "tool_calls" => "tool_use".into(),
-                    "length" => "max_tokens".into(),
-                    _ => "end_turn".into(),
-                };
-                break;
-            }
-            StreamMsg::Error(e) => {
-                return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e })))
-                    .into_response();
-            }
-            _ => {}
-        }
-    }
-    let mut blocks = Vec::new();
-    if !reasoning.is_empty() {
-        blocks.push(json!({ "type": "thinking", "thinking": reasoning }));
-    }
-    if !content.is_empty() {
-        blocks.push(json!({ "type": "text", "text": content }));
-    }
-    for tc in tool_calls {
-        blocks.push(json!({
-            "type": "tool_use",
-            "id": tc.id,
-            "name": tc.name,
-            "input": tc.arguments
-        }));
-    }
-    let id = format!("msg_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
-    (
-        StatusCode::OK,
-        Json(json!({
-            "id": id,
-            "type": "message",
-            "role": "assistant",
-            "model": MODEL_ID,
-            "content": blocks,
-            "stop_reason": stop_reason,
-            "usage": { "input_tokens": prompt_len, "output_tokens": out_tokens }
-        })),
-    )
-        .into_response()
+    messages::respond(rx, prompt_len, req["stream"] == true, policy).await
 }
 
 pub fn run_server(cfg: ServerConfig) {
@@ -2130,6 +2135,60 @@ pub fn run_server(cfg: ServerConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_sequences_cover_splits_overlaps_and_unicode() {
+        for parts in [
+            vec!["hello α", "β", "🙂tail"],
+            vec!["hello αβ🙂tail"],
+            vec!["hel", "lo αβ", "🙂", "tail"],
+        ] {
+            let mut stop = StopBuffer::default();
+            let stops = ["β🙂".into(), "αβ🙂".into(), "αβγ".into()];
+            let result: String = parts.into_iter().map(|p| stop.push(p.into(), &stops)).collect();
+            assert_eq!(result, "hello ");
+            assert_eq!(stop.matched.as_deref(), Some("αβ🙂"));
+            assert!(stop.pending.is_empty());
+        }
+        let mut stop = StopBuffer::default();
+        let stops = ["aaab".into()];
+        assert_eq!(stop.push("aaaa".into(), &stops), "a");
+        assert_eq!(stop.push("xaaa".into(), &stops), "aaax");
+        assert_eq!(stop.pending, "aaa");
+        assert!(stop.matched.is_none());
+    }
+
+    #[test]
+    fn append_replays_anchor_but_preserves_committed_prefix() {
+        for (n, span) in [(8, 1), (4096, 1), (70000, 2)] {
+            let mut slots = [SlotCache::default(), SlotCache::default()];
+            slots[0].tokens = vec![4; n];
+            slots[0].span = span;
+            let mut next = slots[0].tokens.clone();
+            next.extend_from_slice(&[5, 6]);
+            assert_eq!(allocate_slots(&mut slots, &next, span), Some((0, n - 1)));
+            assert_eq!(slots[0].tokens.len(), n);
+        }
+    }
+
+    #[test]
+    fn reassigning_any_continuation_invalidates_only_its_owner() {
+        let mut slots = [SlotCache::default(), SlotCache::default(),
+                         SlotCache::default(), SlotCache::default()];
+        let mut base = vec![101; 70000];
+        assert_eq!(allocate_slots(&mut slots, &base, 2), Some((0, 0)));
+        slots[0].tokens = base.clone();
+        slots[0].in_use = false;
+        slots[1].in_use = false;
+        slots[3].tokens = vec![12, 13];
+        slots[3].span = 1;
+        assert_eq!(allocate_slots(&mut slots, &[202; 512], 1), Some((1, 0)));
+        slots[1].tokens = vec![202; 512];
+        slots[1].in_use = false;
+        base.extend_from_slice(&[303, 304]);
+        assert_eq!(allocate_slots(&mut slots, &base, 2), Some((0, 0)));
+        assert_eq!(slots[3].tokens, vec![12, 13]);
+    }
 
     #[test]
     fn hot_prefix_yields_to_exact_hits_and_busy_slots() {
