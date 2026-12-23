@@ -17,7 +17,7 @@ Built to push the RTX 5090 to its physical silicon limits across single-stream l
   - `cvt.rn.bf16x2.e2m1x2` + `BFMA2` GEMV (`85.3 tok/s` raw `M=1` short ctx, `80.5 tok/s` @ 2K — **91.5% of empirical GDDR7 roofline**).
   - Single-pass 13 KB shared-memory `residual_postnorm_to_nvfp4` with inline tap writes, fused split-KV `gqa_merge_gate_to_nvfp4`, stacked DFlash QKV/KV projections, native PTX `mma.sync.m16n8k16` drafter attention (`2.2×`), and 16-warp parallel `CandidateSelector` (`5.8×`).
 - **Full 1,048,576 (1M) Context on a Single RTX 5090 (`src/engine.rs`)**:
-  - Hybrid INT8 KV cache exploiting Glimmer's 3:1 sliding/global architecture (39 sliding ring layers + 13 global INT8 KV layers) fits **1M tokens in 7.39 GB VRAM** (`5.46 GB` still free alongside the 15.9 GB weights and DFlash2 drafter).
+  - For 16 slots sharing 1,048,576 tokens, the hybrid INT8 KV cache uses about 8.59 GiB including scales. Each of the 39 sliding layers reserves 6,144 cells per slot. Prefill writes up to 4,096 positions before any query reads the previous 2,048-token window. A smaller ring can overwrite keys or values the earliest queries still need. The 13 global layers retain the full context.
 - **Host DDR5 RAM Prefix Cache over Pinned PCIe DMA (`src/ram_cache.rs`)**:
   - Snapshots & restores a full **262K-token KV state in `76.5 ms`** (`24.6 GB/s` = `3.43M eff tok/s`, **633× faster than recomputing prefill**).
 - **Extreme Multi-Agent Parallelism**:
@@ -430,6 +430,10 @@ nvcc -O3 -std=c++20 -arch=sm_120a --use_fast_math --expt-relaxed-constexpr \
 nvcc -O3 -std=c++20 -arch=sm_120a --use_fast_math --expt-relaxed-constexpr \
   tests/attention_decode.cu -o target/check-attention
 ./target/check-attention
+
+nvcc -O3 -std=c++20 -arch=sm_120a --use_fast_math --expt-relaxed-constexpr \
+  tests/prefill_ring.cu -o target/check-prefill-ring
+./target/check-prefill-ring
 
 nvcc -O3 -std=c++20 -arch=sm_120a --use_fast_math --expt-relaxed-constexpr \
   tests/projection_rows.cu cuda/nvfp4_m16_tc.cu -lcublasLt -o target/check-projections
