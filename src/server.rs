@@ -2,7 +2,7 @@
 
 use crate::basalt_loader::BasaltMmap;
 use crate::chat::{
-    ChatRenderer, GlimmerParser, ParseEvent, ParsedToolCall, forced_tool_opening, normalize_tools,
+    ChatRenderer, GlimmerParser, ParseEvent, ParsedToolCall, normalize_tools,
 };
 use crate::dflash::{DFLASH_BLOCK, DFlashDrafter, Proposal, TREE_ROWS, TreeEnd};
 use crate::engine::{GlimmerEngine, PrecisionMode};
@@ -115,13 +115,15 @@ enum StreamMsg {
     Error(String),
 }
 
+mod tools;
+use tools::ToolPlan;
+
 struct GenRequest {
     sampling: Sampling,
     prompt_ids: Vec<i32>,
     max_tokens: usize,
     stop_strings: Vec<String>,
-    tools: Vec<JsonValue>,
-    forced: Option<String>,
+    tools: ToolPlan,
     parse_chat: bool,
     answer_tree: bool,
     retry_draft: bool,
@@ -190,6 +192,24 @@ struct StopBuffer {
 }
 
 impl StopBuffer {
+    // Filter final buffered text before validating pending tool calls.
+    // A stop in the tail can remove all later calls from the turn.
+    fn filter(&mut self, events: &mut Vec<ParseEvent>, stops: &[String]) {
+        if stops.is_empty() {
+            return;
+        }
+        events.retain_mut(|event| {
+            if self.matched.is_some() {
+                return false;
+            }
+            if let ParseEvent::Content(text) = event {
+                *text = self.push(std::mem::take(text), stops);
+                return !text.is_empty();
+            }
+            true
+        });
+    }
+
     fn push(&mut self, text: String, stops: &[String]) -> String {
         if self.matched.is_some() {
             return String::new();
@@ -313,18 +333,10 @@ impl ActiveReq {
 
     fn send_events(&mut self, events: Vec<ParseEvent>) {
         for ev in events {
-            if self.stop.matched.is_some() {
-                break;
+            if matches!(ev, ParseEvent::ToolCall(_)) {
+                self.has_tool_calls = true;
             }
-            if let ParseEvent::Content(text) = ev {
-                let visible = self.stop.push(text, &self.req.stop_strings);
-                self.send_visible(visible);
-            } else {
-                if matches!(ev, ParseEvent::ToolCall(_)) {
-                    self.has_tool_calls = true;
-                }
-                let _ = self.req.tx.send(StreamMsg::Event(ev));
-            }
+            let _ = self.req.tx.send(StreamMsg::Event(ev));
         }
     }
 
@@ -333,7 +345,8 @@ impl ActiveReq {
             return;
         }
         if self.req.parse_chat {
-            let events = self.parser.feed(&piece);
+            let mut events = self.parser.feed(&piece);
+            self.stop.filter(&mut events, &self.req.stop_strings);
             self.send_events(events);
         } else {
             let visible = self.stop.push(piece, &self.req.stop_strings);
@@ -349,8 +362,18 @@ impl ActiveReq {
         let mut truncated = reason == "length" || self.generated_count >= self.req.max_tokens;
         let tail = self.detok.flush_lossy();
         self.feed_piece(tail);
-        if self.req.parse_chat && self.stop.matched.is_none() {
-            let (events, incomplete) = self.parser.finish(truncated);
+        if self.req.parse_chat {
+            let result = self.req.tools.finish(
+                &mut self.parser, truncated, &mut self.stop, &self.req.stop_strings,
+            );
+            let (events, incomplete) = match result {
+                Ok(done) => done,
+                Err(message) => {
+                    let _ = self.req.tx.send(StreamMsg::Error(message));
+                    self.finished = Some("error".into());
+                    return;
+                }
+            };
             truncated |= incomplete;
             self.send_events(events);
         }
@@ -507,6 +530,20 @@ fn load_gpu_runtime(
     Ok((eng, df))
 }
 
+// Prefill samples the first token. Any further token requires room for
+// every physical row of a linear verification, even on a tiny output budget.
+fn prompt_fits(tokens: usize, max_tokens: usize, capacity: usize) -> bool {
+    tokens > 0 && if max_tokens == 1 {
+        tokens < capacity
+    } else {
+        can_verify(tokens, capacity)
+    }
+}
+
+fn can_verify(pos: usize, capacity: usize) -> bool {
+    capacity.saturating_sub(pos) >= DFLASH_BLOCK
+}
+
 fn engine_worker_loop(
     mf: Arc<BasaltMmap>,
     tok: Arc<BpeTokenizer>,
@@ -588,12 +625,12 @@ fn engine_worker_loop(
         if gpu.is_some() {
             while let Some(front) = pending.front() {
                 let total_ctx_cap = cfg.slots * cfg.slot_global_ctx;
-                if front.prompt_ids.is_empty() || front.prompt_ids.len() >= total_ctx_cap {
+                if !prompt_fits(front.prompt_ids.len(), front.max_tokens, total_ctx_cap) {
                     let bad = pending.pop_front().unwrap();
                     metrics.queued.store(pending.len(), Ordering::SeqCst);
                     metrics.in_flight.fetch_sub(1, Ordering::SeqCst);
                     let _ = bad.tx.send(StreamMsg::Error(format!(
-                        "prompt length {} out of bounds (max {})",
+                        "prompt length {} leaves insufficient generation space (capacity {})",
                         bad.prompt_ids.len(),
                         total_ctx_cap
                     )));
@@ -630,7 +667,7 @@ fn engine_worker_loop(
                     && req.retry_draft
                     && req.answer_tree
                     && req.parse_chat
-                    && req.tools.is_empty()
+                    && req.tools.declarations.is_empty()
                     && req.prompt_ids.len() < crate::engine::SLIDING_WINDOW;
                 let retry_tokens = if allow_retry
                     && slots[base_slot].allow_retry
@@ -651,10 +688,7 @@ fn engine_worker_loop(
 
                 let cur_pos = req.prompt_ids.len();
                 let prompt_n = delta.len();
-                let mut parser = GlimmerParser::new(&req.tools);
-                if let Some(prefix) = req.forced.as_deref() {
-                    parser.prime(prefix);
-                }
+                let parser = req.tools.parser();
                 let detok = StreamDetokenizer::new(&tok, req.parse_chat);
                 let checkpoint_enabled = cfg.verification_cache
                     && req.verification_cache
@@ -755,6 +789,7 @@ fn engine_worker_loop(
         let checkpoint_window = (active[0].checkpoint_enabled
             && active[0].windows < crate::checkpoint::WINDOWS)
             .then_some(active[0].windows);
+        debug_assert!(active.iter().all(|a| a.cur_pos + rows <= a.span_slots * cfg.slot_global_ctx));
         let (committed_batch, checkpoint_hit, tree_end) = df.step_mega_batch(
             eng,
             &seq_ids,
@@ -809,19 +844,19 @@ fn engine_worker_loop(
                 }
                 a.push_token(&tok, tid, &mut slots[a.base_slot].tokens);
             }
-            let max_pos = a.span_slots * cfg.slot_global_ctx - DFLASH_BLOCK;
+            let capacity = a.span_slots * cfg.slot_global_ctx;
             // At the first complete decode window past half the budget, leave
             // private reasoning if necessary. Never interrupt a tool or raw completion.
             let budget = a.req.max_tokens.div_ceil(2);
             if cfg.reserve_answer
                 && a.finished.is_none()
                 && a.req.parse_chat
-                && a.req.tools.is_empty()
+                && a.req.tools.declarations.is_empty()
                 && a.parser.is_reasoning()
                 && a.generated_count >= budget
                 && a.generated_count.saturating_sub(n_commit) < budget
                 && a.generated_count + answer_header.len() < a.req.max_tokens
-                && a.cur_pos + 1 + answer_header.len() < max_pos
+                && can_verify(a.cur_pos + 1 + answer_header.len(), capacity)
             {
                 // The last sampled token is still the unprocessed anchor. Commit it
                 // and the recipient transition to both KV and the DFlash tap ring.
@@ -857,7 +892,7 @@ fn engine_worker_loop(
                 a.push_token(&tok, a.anchor, &mut slots[a.base_slot].tokens);
                 active_set_dirty = true;
             }
-            if a.finished.is_none() && a.cur_pos >= max_pos {
+            if a.finished.is_none() && !can_verify(a.cur_pos, capacity) {
                 a.finish_stream(&tok, "length");
             }
             if a.finished.is_some() {
@@ -1255,17 +1290,12 @@ fn extract_stop_strings(req: &JsonValue) -> Vec<String> {
 fn render_openai_prompt(
     st: &AppState,
     req: &JsonValue,
-) -> Result<(String, Vec<JsonValue>, Option<String>), String> {
+) -> Result<(String, ToolPlan), String> {
     let messages = req
         .get("messages")
         .and_then(|v| v.as_array())
         .ok_or("missing messages array")?;
-    let raw_tools = req
-        .get("tools")
-        .and_then(|v| v.as_array())
-        .map(|v| v.as_slice());
-    let tools = normalize_tools(raw_tools);
-    let (tools, forced) = forced_tool_opening(req.get("tool_choice"), tools);
+    let tools = ToolPlan::prepare(req)?;
     let effort = req
         .get("reasoning_effort")
         .and_then(|v| v.as_str())
@@ -1284,13 +1314,13 @@ fn render_openai_prompt(
     let rf = req.get("response_format");
     let prompt = st.chat.render(
         messages,
-        if tools.is_empty() { None } else { Some(&tools) },
+        if tools.declarations.is_empty() { None } else { Some(&tools.declarations) },
         effort,
         rf,
         true,
-        forced.as_deref(),
+        tools.opening.as_deref(),
     )?;
-    Ok((prompt, tools, forced))
+    Ok((prompt, tools))
 }
 
 async fn handle_apply_template(
@@ -1298,7 +1328,7 @@ async fn handle_apply_template(
     Json(req): Json<JsonValue>,
 ) -> Response {
     match render_openai_prompt(&st, &req) {
-        Ok((prompt, _, _)) => (StatusCode::OK, Json(json!({ "prompt": prompt }))).into_response(),
+        Ok((prompt, _)) => (StatusCode::OK, Json(json!({ "prompt": prompt }))).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
@@ -1342,7 +1372,7 @@ async fn handle_mesh_count_tokens(
     let ctx_len = st.cfg.slots * st.cfg.slot_global_ctx;
     let prompt = if req.get("messages").is_some() {
         match render_openai_prompt(&st, &req) {
-            Ok((p, _, _)) => p,
+            Ok((p, _)) => p,
             Err(e) => {
                 return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
             }
@@ -1385,11 +1415,33 @@ fn tool_calls_to_openai_json(calls: &[ParsedToolCall]) -> Vec<JsonValue> {
         .collect()
 }
 
+fn check_prompt(st: &AppState, tokens: usize, budget: usize) -> Result<(), Response> {
+    let capacity = st.cfg.slots * st.cfg.slot_global_ctx;
+    if prompt_fits(tokens, budget, capacity) {
+        return Ok(());
+    }
+    let message = if tokens == 0 {
+        "prompt must not be empty".to_string()
+    } else {
+        format!("prompt length {tokens} leaves insufficient generation space (capacity {capacity})")
+    };
+    Err((StatusCode::BAD_REQUEST, Json(json!({
+        "error": {"type":"invalid_request_error", "message":message}
+    }))).into_response())
+}
+
+const MISSING_END: &str = "generation ended without a terminal event";
+
+fn stream_error(message: &str) -> SseEvent {
+    let err = json!({"error":{"message":message, "type":"server_error"}});
+    SseEvent::default().data(err.to_string())
+}
+
 async fn handle_chat_completions(
     State(st): State<Arc<AppState>>,
     Json(req): Json<JsonValue>,
 ) -> Response {
-    let (prompt, tools, forced) = match render_openai_prompt(&st, &req) {
+    let (prompt, tools) = match render_openai_prompt(&st, &req) {
         Ok(x) => x,
         Err(e) => {
             return (
@@ -1407,6 +1459,9 @@ async fn handle_chat_completions(
         .map(|v| v as usize)
         .unwrap_or(8192)
         .clamp(1, 65536);
+    if let Err(response) = check_prompt(&st, prompt_ids.len(), max_tokens) {
+        return response;
+    }
     let stream = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let include_usage = req
         .get("stream_options")
@@ -1428,7 +1483,6 @@ async fn handle_chat_completions(
         max_tokens,
         stop_strings,
         tools,
-        forced,
         parse_chat: true,
         verification_cache: req
             .get("verification_cache")
@@ -1514,7 +1568,11 @@ async fn handle_chat_completions(
         );
     }
 
-    let comp_tokens = timings_opt.as_ref().map(|t| t.predicted_n).unwrap_or(0);
+    let Some(timings) = timings_opt else {
+        return (StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error":{"message":MISSING_END,"type":"server_error"}}))).into_response();
+    };
+    let comp_tokens = timings.predicted_n;
     let mut resp = json!({
         "id": id,
         "object": "chat.completion",
@@ -1531,11 +1589,7 @@ async fn handle_chat_completions(
             "total_tokens": prompt_len + comp_tokens
         }
     });
-    if let Some(t) = timings_opt {
-        resp.as_object_mut()
-            .unwrap()
-            .insert("timings".into(), t.to_json());
-    }
+    resp["timings"] = timings.to_json();
     (StatusCode::OK, Json(resp)).into_response()
 }
 
@@ -1680,16 +1734,16 @@ fn async_stream_chat(
                     return Some((Ok(SseEvent::default().data(final_chunk.to_string())), s));
                 }
                 StreamMsg::Error(e) => {
-                    let err = json!({ "error": { "message": e, "type": "server_error" } });
                     s.pending_events
                         .push_back(SseEvent::default().data("[DONE]"));
                     s.done = true;
-                    return Some((Ok(SseEvent::default().data(err.to_string())), s));
+                    return Some((Ok(stream_error(&e)), s));
                 }
             }
         }
         s.done = true;
-        Some((Ok(SseEvent::default().data("[DONE]")), s))
+        s.pending_events.push_back(SseEvent::default().data("[DONE]"));
+        Some((Ok(stream_error(MISSING_END)), s))
     })
 }
 
@@ -1705,6 +1759,9 @@ async fn handle_completions(
         .map(|v| v as usize)
         .unwrap_or(512)
         .clamp(1, 65536);
+    if let Err(response) = check_prompt(&st, prompt_ids.len(), max_tokens) {
+        return response;
+    }
     let stream = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let stop_strings = extract_stop_strings(&req);
     let prompt_len = prompt_ids.len();
@@ -1714,7 +1771,7 @@ async fn handle_completions(
             Json(json!({"error":{"type":"invalid_request_error","message":e}}))).into_response(),
     };
 
-    let (tx, mut rx) = mpsc::unbounded_channel::<StreamMsg>();
+    let (tx, rx) = mpsc::unbounded_channel::<StreamMsg>();
     if st
         .cmd_tx
         .send(EngineCmd::Generate(GenRequest {
@@ -1722,8 +1779,7 @@ async fn handle_completions(
             prompt_ids,
             max_tokens,
             stop_strings,
-            tools: Vec::new(),
-            forced: None,
+            tools: ToolPlan::default(),
             parse_chat: false,
             answer_tree: false,
             retry_draft: false,
@@ -1739,6 +1795,14 @@ async fn handle_completions(
             .into_response();
     }
 
+    completion_response(rx, prompt_len, stream).await
+}
+
+async fn completion_response(
+    mut rx: mpsc::UnboundedReceiver<StreamMsg>,
+    prompt_len: usize,
+    stream: bool,
+) -> Response {
     let id = format!("cmpl-{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
     let created = unix_now();
 
@@ -1785,12 +1849,20 @@ async fn handle_completions(
                                 (id, created, prompt_len, rx, done, pend),
                             ));
                         }
-                        _ => {}
+                        StreamMsg::Error(e) => {
+                            pend.push_back(SseEvent::default().data("[DONE]"));
+                            return Some((
+                                Ok(stream_error(&e)),
+                                (id, created, prompt_len, rx, true, pend),
+                            ));
+                        }
+                        StreamMsg::Event(_) => {}
                     }
                 }
                 done = true;
+                pend.push_back(SseEvent::default().data("[DONE]"));
                 Some((
-                    Ok(SseEvent::default().data("[DONE]")),
+                    Ok(stream_error(MISSING_END)),
                     (id, created, prompt_len, rx, done, pend),
                 ))
             },
@@ -1820,7 +1892,11 @@ async fn handle_completions(
             _ => {}
         }
     }
-    let comp_tokens = timings_opt.as_ref().map(|t| t.predicted_n).unwrap_or(0);
+    let Some(timings) = timings_opt else {
+        return (StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error":{"message":MISSING_END,"type":"server_error"}}))).into_response();
+    };
+    let comp_tokens = timings.predicted_n;
     let mut resp = json!({
         "id": id,
         "object": "text_completion",
@@ -1829,11 +1905,7 @@ async fn handle_completions(
         "choices": [{ "index": 0, "text": text, "finish_reason": finish_reason }],
         "usage": { "prompt_tokens": prompt_len, "completion_tokens": comp_tokens, "total_tokens": prompt_len + comp_tokens }
     });
-    if let Some(t) = timings_opt {
-        resp.as_object_mut()
-            .unwrap()
-            .insert("timings".into(), t.to_json());
-    }
+    resp["timings"] = timings.to_json();
     (StatusCode::OK, Json(resp)).into_response()
 }
 
@@ -1901,6 +1973,13 @@ fn anthropic_to_openai_req(req: &JsonValue) -> JsonValue {
                                 Some(other) => other.to_string(),
                                 None => String::new(),
                             };
+                            // The native template only sees text for tool results.
+                            // Keep failed empty results distinct from successful ones.
+                            let content_str = if b["is_error"] == true {
+                                format!("[Tool error]\n{content_str}")
+                            } else {
+                                content_str
+                            };
                             tool_results.push(json!({
                                 "role": "tool",
                                 "tool_call_id": id,
@@ -1955,12 +2034,12 @@ async fn handle_anthropic_count_tokens(
     State(st): State<Arc<AppState>>,
     Json(req): Json<JsonValue>,
 ) -> Response {
-    let (oai, _) = match messages::prepare(&req) {
+    let oai = match messages::prepare(&req) {
         Ok(prepared) => prepared,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
     };
     match render_openai_prompt(&st, &oai) {
-        Ok((prompt, _, _)) => {
+        Ok((prompt, _)) => {
             let n = st.tok.encode(&prompt).len();
             (StatusCode::OK, Json(json!({ "input_tokens": n }))).into_response()
         }
@@ -1972,11 +2051,11 @@ async fn handle_anthropic_messages(
     State(st): State<Arc<AppState>>,
     Json(req): Json<JsonValue>,
 ) -> Response {
-    let (oai, policy) = match messages::prepare(&req) {
+    let oai = match messages::prepare(&req) {
         Ok(prepared) => prepared,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
     };
-    let (prompt, tools, forced) = match render_openai_prompt(&st, &oai) {
+    let (prompt, tools) = match render_openai_prompt(&st, &oai) {
         Ok(x) => x,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     };
@@ -1993,6 +2072,9 @@ async fn handle_anthropic_messages(
         .map(|v| v as usize)
         .unwrap_or(4096)
         .clamp(1, 65536);
+    if let Err(response) = check_prompt(&st, prompt_ids.len(), max_tokens) {
+        return response;
+    }
     let stop_strings = extract_stop_strings(&req);
     let (tx, rx) = mpsc::unbounded_channel::<StreamMsg>();
     if st
@@ -2003,7 +2085,6 @@ async fn handle_anthropic_messages(
             max_tokens,
             stop_strings,
             tools,
-            forced,
             parse_chat: true,
             verification_cache: req
                 .get("verification_cache")
@@ -2028,7 +2109,7 @@ async fn handle_anthropic_messages(
             .into_response();
     }
 
-    messages::respond(rx, prompt_len, req["stream"] == true, policy).await
+    messages::respond(rx, prompt_len, req["stream"] == true, req["thinking"]["type"] == "disabled").await
 }
 
 pub fn run_server(cfg: ServerConfig) {
@@ -2135,6 +2216,52 @@ pub fn run_server(cfg: ServerConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn raw_completion_never_swallows_failure_or_premature_end() {
+        for explicit in [true, false] {
+            for stream in [true, false] {
+                let (tx, rx) = mpsc::unbounded_channel();
+                tx.send(StreamMsg::RawText("prefix".into())).unwrap();
+                if explicit {
+                    tx.send(StreamMsg::Error("worker unavailable".into())).unwrap();
+                }
+                drop(tx);
+                let response = completion_response(rx, 2, stream).await;
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+                let text = std::str::from_utf8(&body).unwrap();
+                let expected = if explicit { "worker unavailable" } else { "terminal event" };
+                if stream {
+                    let frames: Vec<_> = text.lines().filter_map(|l| l.strip_prefix("data: ")).collect();
+                    assert_eq!(frames.len(), 3, "{text}");
+                    assert!(frames[0].contains("prefix"));
+                    assert!(frames[1].contains("error") && frames[1].contains(expected));
+                    assert_eq!(frames[2], "[DONE]");
+                } else {
+                    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+                    assert!(text.contains(expected));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn admission_reserves_physical_space_for_first_verification() {
+        for cap in [SLOT_GLOBAL_CTX, DEFAULT_SLOTS * SLOT_GLOBAL_CTX] {
+            for remaining in 0..=DFLASH_BLOCK + 1 {
+                let prompt = cap - remaining;
+                assert_eq!(can_verify(prompt, cap), remaining >= DFLASH_BLOCK);
+                assert_eq!(prompt_fits(prompt, 1, cap), remaining >= 1);
+                for budget in [2, 65536] {
+                    assert_eq!(prompt_fits(prompt, budget, cap), remaining >= DFLASH_BLOCK,
+                               "capacity={cap}, remaining={remaining}, budget={budget}");
+                }
+            }
+        }
+        assert!(!prompt_fits(0, 1, MAX_CONTEXT));
+        assert!(!prompt_fits(MAX_CONTEXT + 1, 1, MAX_CONTEXT));
+    }
 
     #[test]
     fn stop_sequences_cover_splits_overlaps_and_unicode() {

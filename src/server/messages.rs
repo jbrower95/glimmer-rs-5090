@@ -2,80 +2,36 @@
 // commit tool blocks only after the parser reports a complete turn.
 use super::*;
 
-#[derive(Default)]
-pub(super) struct Policy {
-    required: bool,
-    named: Option<String>,
-    single: bool,
-    disabled: bool,
-}
-
-pub(super) fn prepare(req: &JsonValue) -> Result<(JsonValue, Policy), String> {
+pub(super) fn prepare(req: &JsonValue) -> Result<JsonValue, String> {
     let mut oai = anthropic_to_openai_req(req);
-    let mut policy = Policy::default();
+    if req["thinking"]["type"] == "disabled" {
+        // The native template has no zero-effort level. Use the minimum
+        // for auto tool selection and prefill to=user for plain answers.
+        oai["thinking"] = json!({"type": "disabled"});
+        oai["reasoning_effort"] = json!("low");
+    }
     let Some(choice) = req.get("tool_choice").filter(|x| !x.is_null()) else {
-        return Ok((oai, policy));
+        return Ok(oai);
     };
-    let kind = choice["type"]
-        .as_str()
-        .ok_or("tool_choice requires a type")?;
-    let tools = oai["tools"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
     if let Some(value) = choice.get("disable_parallel_tool_use") {
-        policy.single = value
+        let single = value
             .as_bool()
             .ok_or("disable_parallel_tool_use must be boolean")?;
+        oai["parallel_tool_calls"] = json!(!single);
     }
-    let mapped = match kind {
-        "auto" => json!("auto"),
-        "none" => {
-            policy.disabled = true;
-            json!("none")
-        }
-        "any" if !tools.is_empty() => {
-            policy.required = true;
-            json!("required")
-        }
-        "any" => return Err("tool_choice any requires tools".into()),
-        "tool" => {
-            let name = choice["name"]
-                .as_str()
-                .filter(|v| !v.is_empty())
-                .ok_or("tool_choice tool requires a name")?;
-            if !tools.iter().any(|t| t["function"]["name"] == name) {
-                return Err("tool_choice names an undeclared tool".into());
-            }
-            policy.required = true;
-            policy.named = Some(name.into());
-            json!({"type":"function","function":{"name":name}})
-        }
+    oai["tool_choice"] = match choice["type"].as_str() {
+        Some("auto") => json!("auto"),
+        Some("none") => json!("none"),
+        Some("any") => json!("required"),
+        Some("tool") => json!({"type":"function","function":{"name":choice["name"]}}),
         _ => return Err("unsupported tool_choice type".into()),
     };
-    oai["tool_choice"] = mapped;
-    Ok((oai, policy))
-}
-
-impl Policy {
-    fn check(&self, calls: &[ParsedToolCall]) -> Result<(), String> {
-        if self.disabled && !calls.is_empty()
-            || self.required && calls.is_empty()
-            || self.single && calls.len() > 1
-            || self
-                .named
-                .as_ref()
-                .is_some_and(|name| calls.iter().any(|call| call.name != *name))
-        {
-            return Err("model response did not satisfy tool_choice".into());
-        }
-        Ok(())
-    }
+    Ok(oai)
 }
 
 struct Turn {
     rx: mpsc::UnboundedReceiver<StreamMsg>,
-    policy: Policy,
+    hide_thinking: bool,
     calls: Vec<ParsedToolCall>,
 }
 
@@ -91,6 +47,7 @@ impl Turn {
                 StreamMsg::Event(ParseEvent::Content(s)) | StreamMsg::RawText(s) => {
                     return Ok(Part::Text("text", s));
                 }
+                StreamMsg::Event(ParseEvent::Reasoning(_)) if self.hide_thinking => continue,
                 StreamMsg::Event(ParseEvent::Reasoning(s)) => return Ok(Part::Text("thinking", s)),
                 StreamMsg::Event(ParseEvent::ToolCall(tc)) => self.calls.push(tc),
                 StreamMsg::Error(e) => return Err(e),
@@ -103,7 +60,6 @@ impl Turn {
                         self.calls.clear();
                         ("max_tokens", None)
                     } else {
-                        self.policy.check(&self.calls)?;
                         if !self.calls.is_empty() {
                             ("tool_use", None)
                         } else if stop_sequence.is_some() {
@@ -131,11 +87,11 @@ pub(super) async fn respond(
     rx: mpsc::UnboundedReceiver<StreamMsg>,
     prompt_len: usize,
     stream: bool,
-    policy: Policy,
+    hide_thinking: bool,
 ) -> Response {
     let mut turn = Turn {
         rx,
-        policy,
+        hide_thinking,
         calls: Vec::new(),
     };
     let mut message = json!({
@@ -270,6 +226,12 @@ mod tests {
         })
     }
 
+    fn mapped_plan(req: &JsonValue) -> Result<(JsonValue, ToolPlan), String> {
+        let mapped = prepare(req)?;
+        let plan = ToolPlan::prepare(&mapped)?;
+        Ok((mapped, plan))
+    }
+
     #[test]
     fn choices_are_checked_before_releasing_any_tool_blocks() {
         let call = ParsedToolCall {
@@ -285,25 +247,25 @@ mod tests {
                 arguments: json!({}),
             },
         ];
-        let (mapped, none) = prepare(&request_with(json!({"type": "none"}))).unwrap();
+        let (mapped, none) = mapped_plan(&request_with(json!({"type": "none"}))).unwrap();
         assert_eq!(mapped["tool_choice"], "none");
-        assert!(none.check(&pair).is_err());
-        assert!(none.check(&[]).is_ok());
+        assert!(none.check(pair.iter()).is_err());
+        assert!(none.check(std::iter::empty()).is_ok());
 
-        let (mapped, required) = prepare(&request_with(
+        let (mapped, required) = mapped_plan(&request_with(
             json!({"type":"any", "disable_parallel_tool_use":true}),
         ))
         .unwrap();
         assert_eq!(mapped["tool_choice"], "required");
-        assert!(required.check(&[]).is_err());
-        assert!(required.check(&pair).is_err());
-        assert!(required.check(&pair[..1]).is_ok());
+        assert!(required.check(std::iter::empty()).is_err());
+        assert!(required.check(pair.iter()).is_err());
+        assert!(required.check(pair[..1].iter()).is_ok());
 
         let (mapped, named) =
-            prepare(&request_with(json!({"type":"tool","name":"lookup"}))).unwrap();
+            mapped_plan(&request_with(json!({"type":"tool","name":"lookup"}))).unwrap();
         assert_eq!(mapped["tool_choice"]["function"]["name"], "lookup");
-        assert!(named.check(&pair).is_err());
-        assert!(named.check(&pair[..1]).is_ok());
-        assert!(prepare(&request_with(json!({"type":"tool","name":"missing"}))).is_err());
+        assert!(named.check(pair.iter()).is_err());
+        assert!(named.check(pair[..1].iter()).is_ok());
+        assert!(mapped_plan(&request_with(json!({"type":"tool","name":"missing"}))).is_err());
     }
 }

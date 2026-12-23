@@ -243,33 +243,6 @@ pub fn normalize_tools(tools: Option<&[JsonValue]>) -> Vec<JsonValue> {
     out
 }
 
-pub fn forced_tool_opening(
-    tool_choice: Option<&JsonValue>,
-    tools: Vec<JsonValue>,
-) -> (Vec<JsonValue>, Option<String>) {
-    let Some(tc) = tool_choice else {
-        return (tools, None);
-    };
-    if let Some(s) = tc.as_str() {
-        return match s {
-            "none" => (Vec::new(), None),
-            "required" => (tools, Some(" to=".to_string())),
-            _ => (tools, None),
-        };
-    }
-    if let Some(name) = tc
-        .get("function")
-        .and_then(|f| f.get("name"))
-        .or_else(|| tc.get("name"))
-        .and_then(|n| n.as_str())
-    {
-        let open =
-            format!(" to={name}<|message|><atem:function_calls>\n<atem:invoke name=\"{name}\">\n");
-        return (tools, Some(open));
-    }
-    (tools, None)
-}
-
 #[derive(Debug, Clone)]
 pub struct ParsedToolCall {
     pub id: String,
@@ -397,6 +370,12 @@ impl GlimmerParser {
             pending: Vec::new(),
             incomplete: false,
         }
+    }
+
+    // An explicit "none" removes the tool declarations from the prompt,
+    // but the model can still attempt calls based on earlier turns.
+    pub fn guard_tool_markup(&mut self) {
+        self.has_tools = true;
     }
 
     // Named tool_choice prefills part of the call in the prompt. The parser

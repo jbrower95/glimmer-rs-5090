@@ -244,6 +244,26 @@ reasoning to the answer at the first decode window crossing half the
 output budget if the model is still reasoning. This applies to chat
 without tools. The control tokens count toward the original output limit.
 
+A single output token needs one free context position. For larger budgets,
+the server needs at least 16 free positions for a physical verification
+window. Requests without that space receive HTTP 400 before streaming.
+A generation error after streaming starts produces an error event.
+
+#### Tool calls and Messages
+
+Both chat APIs check the whole group of tool calls before releasing any
+of them. A named choice permits only that name. Calls that violate the
+choice produce an error, and a token limit still discards pending calls.
+The names `self`, `user` and `commentary` are reserved Glimmer channels.
+Declarations or prior tool calls using these names receive HTTP 400.
+
+On `/v1/messages`, a failed tool result keeps its original content with a
+`[Tool error]` prefix. Setting `"thinking": {"type": "disabled"}` skips
+the reasoning preamble for plain answers and omits thinking blocks in
+both JSON and streaming responses. Automatic tool selection can still
+use internal tokens at Glimmer's lowest reasoning level. Those tokens
+count toward the budget and usage.
+
 #### Sampling
 
 The serving endpoints use the [Meta NVFP4 generation settings](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4/blob/main/generation_config.json)
@@ -366,9 +386,13 @@ when interpreting its average, since different prompts usually see no hits.
 ### Serving regression checks
 
 Run `cargo test --release --locked` for the allocator, stop matching and tool policy tests.
-To exercise the full GPU server, run `python3 tests/serve_regressions.py -v` on
-an idle instance at `127.0.0.1:8090` configured with 16 slots of 65,536 tokens each.
-The suite changes the prompt cache. It checks reuse after appending a generated
+The capacity test exercises the same admission checks as the GPU worker
+without launching a window outside the allocation. Run both HTTP suites
+on an idle instance at `127.0.0.1:8090` configured with 16 slots of 65,536 tokens each.
+Run `python3 tests/serve_contracts.py -v` and `python3 tests/serve_regressions.py -v`.
+The first suite checks tool failure history, forced choices, reserved names,
+disabled thinking and invalid streaming requests. Both suites warm the prompt
+cache. The second checks reuse after appending a generated
 token and after overwriting part of a 66k-token prompt. It also checks split
 and within-token stops, Messages tool choice, streaming event order and
 truncated tool input. The tests inspect generated calls without executing them.

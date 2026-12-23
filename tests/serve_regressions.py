@@ -54,7 +54,7 @@ MESSAGES = dict(model="glimmer-15-30b", temperature=0, max_tokens=256,
                                               required=["client_id"]))])
 
 
-class LiveRegressions(unittest.TestCase):
+class IdleServer(unittest.TestCase):
     def setUp(self):
         for _ in range(30):
             status = request("/v1/status")
@@ -63,6 +63,8 @@ class LiveRegressions(unittest.TestCase):
             time.sleep(.1)
         self.fail("Run on an idle Glimmer server")
 
+
+class LiveRegressions(IdleServer):
     def append(self, prompt, first):
         token = first["choices"][0]["text"]
         self.assertTrue(token)
