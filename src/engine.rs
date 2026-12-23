@@ -17,7 +17,31 @@ pub const HEAD_DIM: usize = 128;
 pub const Q_DIM: usize = N_HEADS * HEAD_DIM; // 4096
 pub const QGKV_DIM: usize = 4096 + 4096 + 256 + 256; // 8704
 pub const SLIDING_WINDOW: usize = 2048;
-pub const SLIDING_RING_CAP: usize = 4096;
+// QGKV stores the entire chunk before any query in it reads the cache.
+// Reserve disjoint cells for the oldest query's history and every new
+// position, including when the chunk crosses the end of the ring.
+fn sliding_ring_capacity(max_prefill_rows: usize) -> usize {
+    SLIDING_WINDOW + max_prefill_rows.max(64)
+}
+
+#[test]
+fn sliding_ring_retains_the_full_prefill_span() {
+    for max_rows in [32, 512, 2048, 4096] {
+        let cap = sliding_ring_capacity(max_rows);
+        let mut ring = vec![usize::MAX; cap];
+        let mut pos: usize = 0;
+        for chunk in [max_rows, max_rows, 17, max_rows, max_rows.min(2048), 32, 16] {
+            let end = pos + chunk;
+            for i in pos..end {
+                ring[i % cap] = i;
+            }
+            for i in pos.saturating_sub(SLIDING_WINDOW - 1)..end {
+                assert_eq!(ring[i % cap], i, "max_rows={max_rows} pos={pos} chunk={chunk}");
+            }
+            pos = end;
+        }
+    }
+}
 pub const RMS_EPS: f32 = 1e-5;
 pub const POST_NORM_EPS: f32 = 1e-8;
 pub const Q_SCALE: f32 = 3.869999885559082;
@@ -216,9 +240,7 @@ impl GlimmerEngine {
         );
 
         // Allocate hybrid KV caches (39 sliding rings + 13 global caches)
-        // Reserve +64 guard cells on sliding rings (2112 >= 2048 + 32) so 32-row tree & 16-row linear
-        // draft writes never collide with any live token in the 2048-token sliding window!
-        let sliding_cap = if max_slots >= 16 { SLIDING_WINDOW + 64 } else { SLIDING_RING_CAP };
+        let sliding_cap = sliding_ring_capacity(max_m);
         let mut kv_layers = Vec::with_capacity(N_LAYERS);
         let elem_bytes = if kv_is_int8 { 1usize } else { 2usize };
         for l in 0..N_LAYERS {

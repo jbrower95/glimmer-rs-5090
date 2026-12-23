@@ -217,7 +217,7 @@ fn retry_block(previous: &[i32], prefix: &[i32]) -> Option<[i32; DFLASH_BLOCK]> 
 impl ActiveReq {
     fn use_answer_tree(&self, max_kv_len: usize) -> bool {
         // 32-row tree verification runs at ~same latency as 16-row linear up to 32K ctx
-        // (sliding-window ring cap 2112 safely wraps all positions without colliding with live KV).
+        // The sliding ring also reserves space for the full prefill chunk.
         const MAX_TREE_CTX: usize = 32_768;
         self.req.answer_tree && max_kv_len <= MAX_TREE_CTX
     }
