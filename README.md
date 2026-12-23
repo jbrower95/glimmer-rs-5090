@@ -363,6 +363,30 @@ leaves ordinary prompt KV reuse and the separate opt-in retry setting
 unchanged. Mesh repeats its speed prompt. Report fresh and warm rates separately
 when interpreting its average, since different prompts usually see no hits.
 
+### Attention retrieval regression
+
+Run `python3 tests/attention_retrieval.py` to check the fixtures and scorer offline.
+With an idle Glimmer server on port 8090 and at least 65,536 tokens available,
+run the live check before and after changes to prefill, attention or caching.
+Use fresh output files for each run.
+
+```bash
+python3 tests/attention_retrieval.py --live --report retrieval.md > retrieval.jsonl
+```
+
+Include the Markdown table in performance reports. The 12 seeded prompts use
+low reasoning effort and the server's sampling defaults. They test three
+markers near 10%, 50% and 90% of each prompt and a fourth, absent key.
+The six varied-note prompts rotate all assignments of names to positions.
+Each answer must match the JSON array in the requested order with a real
+null for the missing key and a normal stop. The command exits nonzero on
+a miss or an incomplete run. Only complete runs produce the Markdown file.
+
+The [reference run](benchmarks/attention-retrieval-2026-12-23.md) scored
+12/12 after the sliding-ring fix and 2/12 before. Recheck misses with the
+same checkpoint and settings. The CUDA prefill test below compares against
+non-wrapping storage independently of sampled text.
+
 ### Tool-loop regression checks
 
 Run `python3 tests/tool_loops.py` for offline scoring tests. With a local
