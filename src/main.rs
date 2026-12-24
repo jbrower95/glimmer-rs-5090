@@ -473,7 +473,7 @@ fn main() {
                 serde_json::json!({"role": "system", "content": "You are helpful."}),
                 serde_json::json!({"role": "user", "content": "Hello world! 12345 🚀"}),
             ];
-            let rendered = chat.render(&msgs, None, Some("low"), None, true, None).expect("render");
+            let rendered = chat.render(&msgs, None, Some("low"), None, true, None, false).expect("render");
             println!("RENDERED: {rendered}");
             let ids = tok.encode("<|begin_of_text|><|start|>user<|message|>Hello world! 12345 🚀<|eot|><|start|>assistant");
             println!("TOKENS: {:?}", ids);

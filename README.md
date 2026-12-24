@@ -224,6 +224,10 @@ export CUDA_HOME=/usr/local/cuda
 cargo build --release
 ```
 
+The [cuBLASLt 13.11 runtime trial](benchmarks/cublaslt-2026-12-24.md)
+compares sustained and synchronized workloads on an RTX 5090 and explains
+how to validate a library upgrade. The build requirements are unchanged.
+
 ### Serving Glimmer locally
 
 The server reads the tokenizer, chat template and weights from a single
@@ -293,13 +297,20 @@ different batching, prefix cache and attention layouts.
 
 For batches in which every sampled lane uses top-k at most 64, the GPU
 keeps the best 64 tokens in each 4,096-token tile and merges those lists
-with a second stable sort. Any sampled lane requesting a wider or
+with a stable sort. Draft selection uses the same algorithm for the top 16.
+The Kth largest thread maximum gives a lower bound on the Kth largest
+tile score. Compact all scores at or above that bound in vocabulary order
+to preserve ties. If more than 256 qualify, sort the entire tile. Target
+sampling and draft selection reuse the same workspace on one stream.
+
+Any sampled lane requesting a wider or
 unbounded distribution selects the original full sort for the batch.
 Greedy lanes keep their argmax result. The CUDA graph cache distinguishes
 all three modes. Both sampling paths share the filter, RNG and workspace.
 
 The GPU test compares a captured graph to a CPU reference using synthetic
-logits. The HTTP test needs an idle server on port 8090.
+logits and checks the full target and draft shortlists against a stable CPU
+ranking, including ties, concentrated winners and padded rows. The HTTP test needs an idle server on port 8090.
 
 ```bash
 nvcc -O3 -std=c++20 -arch=sm_120a --use_fast_math --expt-relaxed-constexpr \
@@ -421,7 +432,23 @@ The [reference run](benchmarks/attention-retrieval-2026-12-23.md) scored
 same checkpoint and settings. The CUDA prefill test below compares against
 non-wrapping storage independently of sampled text.
 
+### Draft cache after interrupted output
+
+A verification window can commit more rows than the client receives.
+If those additional rows wrap the 2,048-token draft ring, discard the slot
+history before reuse. On an idle server, run `python3 tests/draft_wrap.py`
+to exercise a two-token limit on each side of the wrap boundary. The test
+checks that the safe prefix is still reused and the overwritten one is not.
+
 ### Tool-loop regression checks
+
+With tools available, the server adds a short advisory to the last tool
+result in the rendered prompt after three identical inspection groups or
+an A/B/A/B cycle. This applies to matching read calls and a limited subset
+of grep and sed commands. Arguments and results must match after alignment
+by call ID, ignoring source handles on context excerpts. Forced tool openings
+skip the advisory. It does not block calls, change client history or verify
+completion. Set `"loop_guard": false` to opt out, also when counting tokens.
 
 Run `python3 tests/tool_loops.py` for offline scoring tests. With a local
 server on port 8090, `python3 tests/tool_history.py` checks rendering,
@@ -431,16 +458,19 @@ result. Rendering uses no GPU generation.
 For a bounded behavioral comparison on an idle GPU, run
 
 ```bash
-python3 tests/tool_loops.py --live --compare --seeds 137 383 > tool-loops.jsonl
+python3 tests/tool_loops.py --live --compare --seeds 11 47 81 97 > tool-loops.jsonl
+python3 tests/tool_loops.py --live --incident --compare --seeds 11 47 81 97 > paired-reads.jsonl
 ```
 
 Each synthetic Swift history starts with successful repeated inspections.
 The probes cover one read, paired reads, grep, sed and alternating commands
 with either full results or shortened excerpts. For each case they try greedy
 decoding and one sampled run per seed at high reasoning effort. The comparison
-alternates which variant runs first. The warning variant adds a simulated
-runner reminder to the last result. Use `--notice` for that variant alone
-or omit both flags for the baseline alone.
+alternates which variant runs first. The warning variant enables the server
+advisory. Use `--notice` for that variant alone or omit both flags to
+explicitly disable the advisory. `--incident` starts with 108 synthetic
+paired reads, reversed result order and changing source handles. It models
+the shape of a runaway session without replaying private prompts.
 
 The harness never runs commands or edits files. It accepts only one
 structured request for the exact edit. A retry followed by that request
@@ -450,6 +480,24 @@ query stops the replay and is reported separately. The live probe exits
 nonzero if any tested case misses the edit, including the baseline. Keep
 this diagnostic separate from deterministic CI. In production, the caller
 owns the retry limit and verification of actual file changes.
+
+### Coding throughput
+
+Run `python3 tests/coding_workers.py` to validate the grader, broken fixtures
+and cutoff handling. Requires Linux, bubblewrap with user namespaces,
+prlimit and Python under /usr. Each generated solution runs with an isolated
+network, read-only runtime, a single read-only input file and resource limits.
+Expected values stay with the grader outside the sandbox. There is no
+unsandboxed fallback.
+
+On an idle local server, add `--live` to run the same 16 Python tickets at
+1, 4 and 16 concurrent workers. Eight repair tasks have two tickets each.
+Workers get up to five requests, two writes and eight checks per solution.
+Scores include model, tool, sandbox and retry time, excluding idle checks
+between batches. `--retry-length` discards a truncated turn and allows one
+retry within the five requests. This is a benchmark option only. It does
+not change production retry policy. These short exercises measure tested
+repairs per minute and cannot predict full repository task completion.
 
 ### Optional retry drafts
 

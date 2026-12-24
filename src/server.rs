@@ -413,6 +413,17 @@ fn common_prefix_len(a: &[i32], b: &[i32]) -> usize {
 }
 
 impl SlotCache {
+    // The GPU commits a whole verified prefix before the host observes a
+    // cutoff or disconnect. If unreported rows wrapped the draft ring,
+    // a future exact append can need taps that are already gone.
+    fn release(&mut self, processed: usize) {
+        if processed > crate::dflash::DFLASH_WINDOW && processed > self.tokens.len() {
+            *self = Self::default();
+        } else {
+            self.in_use = false;
+        }
+    }
+
     fn reusable_prefix(&self, prompt: &[i32]) -> usize {
         let prev = self.tokens.len();
         let matched = common_prefix_len(&self.tokens, prompt);
@@ -905,7 +916,8 @@ fn engine_worker_loop(
             while i < active.len() {
                 if active[i].finished.is_some() {
                     let done = active.remove(i);
-                    for s in done.base_slot..done.base_slot + done.span_slots {
+                    slots[done.base_slot].release(done.cur_pos);
+                    for s in done.base_slot + 1..done.base_slot + done.span_slots {
                         slots[s].in_use = false;
                     }
                     let t = GenTimings {
@@ -1319,6 +1331,7 @@ fn render_openai_prompt(
         rf,
         true,
         tools.opening.as_deref(),
+        req["loop_guard"] != false,
     )?;
     Ok((prompt, tools))
 }
@@ -2011,6 +2024,7 @@ fn anthropic_to_openai_req(req: &JsonValue) -> JsonValue {
     }
     let mut out = Map::new();
     out.insert("messages".into(), JsonValue::Array(messages));
+    out.insert("loop_guard".into(), req["loop_guard"].clone());
     if let Some(tools) = req.get("tools").and_then(|v| v.as_array()) {
         let converted: Vec<JsonValue> = tools
             .iter()
@@ -2243,6 +2257,26 @@ mod tests {
                     assert!(text.contains(expected));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn early_exit_cannot_retain_a_prefix_with_overwritten_draft_taps() {
+        for (visible, processed, keep) in [
+            (2048, 2062, false), // length after two tokens
+            (2047, 2062, false), // receiver disappeared
+            (4096, 4108, false), // exact append can also need lost taps
+            (2040, 2048, true),  // surplus, no wrap
+            (4096, 4095, true),  // ordinary append
+        ] {
+            let mut slots = [SlotCache::default()];
+            let mut ids = vec![42; visible];
+            assert_eq!(allocate_slots(&mut slots, &ids, 1), Some((0, 0)));
+            slots[0].tokens = ids.clone();
+            slots[0].release(processed);
+            ids.push(43);
+            let expected = if keep { visible - 1 } else { 0 };
+            assert_eq!(allocate_slots(&mut slots, &ids, 1), Some((0, expected)));
         }
     }
 

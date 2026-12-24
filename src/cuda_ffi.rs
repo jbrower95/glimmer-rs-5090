@@ -454,6 +454,18 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
 
+    pub fn glimmer_draft_select(
+        logits_bf16: *const c_void,
+        out_ids: *mut i32,
+        out_scores: *mut f32,
+        m: i32,
+        vocab: i32,
+        vocab_stride: i32,
+        scratch: *mut c_void,
+        bytes: usize,
+        stream: CudaStream,
+    ) -> i32;
+
     pub fn glimmer_dflash_topk16(
         logits_bf16: *const c_void,
         out_ids: *mut i32,

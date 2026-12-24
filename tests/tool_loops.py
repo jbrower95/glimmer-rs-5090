@@ -26,8 +26,7 @@ CASES = {"read": [[READ]] * 3, "pair": [[READ, SECOND]] * 3,
          "grep": [[GREP]] * 3, "sed": [[SED]] * 3,
          "alternating": [[GREP], [SED], [GREP], [SED]]}
 LIMIT = 3
-NOTICE = ("\n[Runner: This inspection already succeeded. Use the available results "
-          "to advance the task. Do not repeat successful inspections unless the file changes.]")
+CASES["pair108"] = [[READ, SECOND]] * 108
 
 
 def call(action, uid):
@@ -69,10 +68,8 @@ def history(case, excerpt):
     return messages
 
 
-def replay(case, excerpt, complete, notice=False):
+def replay(case, excerpt, complete):
     messages = history(case, excerpt)
-    if notice:
-        messages[-1]["content"] += NOTICE
     seen = {action_key(a) for group in CASES[case] for a in group}
     used = {m["tool_call_id"] for m in messages if m["role"] == "tool"}
     for turn in range(LIMIT):
@@ -129,6 +126,13 @@ class ReplayTests(unittest.TestCase):
         reordered = dict(reversed(list(EDIT[1].items())))
         self.assertEqual(self.run_script("read", [("edit", reordered)]), ("edit_requested", 0))
 
+    def test_incident_shape_and_recovery(self):
+        msgs = history("pair108", True)
+        self.assertEqual(sum(m["role"] == "assistant" for m in msgs), 108)
+        self.assertEqual(len({m["tool_call_id"] for m in msgs if m["role"] == "tool"}), 216)
+        self.assertEqual(self.run_script("pair108", *([[READ, SECOND]] * 3)), ("loop", 3))
+        self.assertEqual(self.run_script("pair108", [EDIT]), ("edit_requested", 0))
+
     def test_no_false_completion(self):
         self.assertEqual(self.run_script("grep", "stop"), ("missing_edit", 0))
         self.assertEqual(self.run_script("grep", "length"), ("incomplete", 0))
@@ -136,21 +140,24 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(self.run_script("grep", [EDIT]), ("edit_requested", 0))
 
 
-def live(seeds, notice, compare):
+def live(seeds, notice, compare, incident):
     summary = Counter()
-    cases = itertools.product(CASES, (False, True), [None, *seeds])
+    scenarios = [("pair108", True)] if incident else itertools.product(
+        [case for case in CASES if case != "pair108"], (False, True))
+    cases = ((case, excerpt, seed) for case, excerpt in scenarios for seed in [None, *seeds])
     for index, (case, excerpt, seed) in enumerate(cases):
         def complete(messages, turn):
             # Vary the per-request seed so retries don't reset the same random stream.
             opts = {"temperature": 0} if seed is None else {"seed": seed + turn}
             body = dict(model="glimmer-15-30b", messages=messages, tools=TOOLS,
-                        tool_choice="auto", reasoning_effort="high", max_completion_tokens=1024, **opts)
+                        tool_choice="auto", loop_guard=warning, reasoning_effort="high",
+                        max_completion_tokens=1024, **opts)
             return request("/v1/chat/completions", body)["choices"][0]
 
         # Counterbalance which version sees the shared history first.
         variants = [bool(index % 2), not bool(index % 2)] if compare else [notice]
         for warning in variants:
-            outcome, repeats = replay(case, excerpt, complete, warning)
+            outcome, repeats = replay(case, excerpt, complete)
             mode = "greedy" if seed is None else "sampled"
             summary[warning, mode, outcome] += 1
             print(json.dumps(dict(case=case, excerpt=excerpt, mode=mode, seed=seed, notice=warning,
@@ -163,9 +170,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true", help="Also run bounded loopback GPU probes")
     parser.add_argument("--seeds", type=int, nargs="+", default=[11, 47])
+    parser.add_argument("--incident", action="store_true",
+                        help="Start with 108 synthetic paired reads and changing result handles")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--notice", action="store_true",
-                      help="Simulate a runner warning on the last successful result")
+                      help="Enable the server inspection advisory")
     mode.add_argument("--compare", action="store_true",
                       help="Pair each baseline history with the same history plus a warning")
     args = parser.parse_args()
@@ -173,4 +182,4 @@ if __name__ == "__main__":
     if not unittest.TextTestRunner().run(suite).wasSuccessful():
         sys.exit(1)
     if args.live:
-        sys.exit(live(args.seeds, args.notice, args.compare))
+        sys.exit(live(args.seeds, args.notice, args.compare, args.incident))
