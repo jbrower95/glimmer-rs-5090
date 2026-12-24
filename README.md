@@ -224,6 +224,10 @@ export CUDA_HOME=/usr/local/cuda
 cargo build --release
 ```
 
+The [cuBLASLt 13.11 runtime trial](benchmarks/cublaslt-2026-12-24.md)
+compares sustained and synchronized workloads on an RTX 5090 and explains
+how to validate a library upgrade. The build requirements are unchanged.
+
 ### Serving Glimmer locally
 
 The server reads the tokenizer, chat template and weights from a single
