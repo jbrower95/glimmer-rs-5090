@@ -892,15 +892,13 @@ impl DFlashDrafter {
 
         // 4. Top-16 shortlist + Low-rank CandidateSelector
         unsafe {
-            glimmer_dflash_topk16(
-                eng.d_logits.ptr,
-                self.d_cand_ids.ptr as *mut i32,
-                self.d_cand_scores.ptr as *mut f32,
-                m as i32,
-                VOCAB as i32,
-                VOCAB_PAD as i32,
-                eng.stream,
-            );
+            // Draft selection and target sampling run on the same stream.
+            // No shortlist survives verification in the shared sort workspace.
+            cuda_check(glimmer_draft_select(
+                eng.d_logits.ptr, self.d_cand_ids.ptr.cast(), self.d_cand_scores.ptr.cast(),
+                m as i32, VOCAB as i32, VOCAB_PAD as i32,
+                self.sample_workspace.ptr, self.sample_workspace.bytes, eng.stream,
+            ), "draft shortlist");
             cuda_check(
                 glimmer_bf16_gemm(
                     m as i32,
@@ -1260,7 +1258,7 @@ impl DFlashDrafter {
             self.linear_df(eng, &eng.output_head, self.d_norm.ptr, eng.d_logits.ptr, m, true);
         });
         let t_topk = meas(&|| unsafe {
-            glimmer_dflash_topk16(eng.d_logits.ptr, self.d_cand_ids.ptr as *mut i32, self.d_cand_scores.ptr as *mut f32, m as i32, VOCAB as i32, VOCAB_PAD as i32, eng.stream);
+            cuda_check(glimmer_draft_select(eng.d_logits.ptr, self.d_cand_ids.ptr.cast(), self.d_cand_scores.ptr.cast(), m as i32, VOCAB as i32, VOCAB_PAD as i32, self.sample_workspace.ptr, self.sample_workspace.bytes, eng.stream), "profile draft shortlist");
         });
         let t_sel = meas(&|| unsafe {
             glimmer_bf16_gemm(m as i32, DFLASH_SEL_RANK as i32, HIDDEN as i32, self.sel_hidden.ptr, self.d_norm.ptr, self.d_h_proj.ptr, 1.0, 0.0, eng.stream);

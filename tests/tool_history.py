@@ -67,6 +67,23 @@ class HistoryTest(unittest.TestCase):
         messages[-2]["content"] = "updated final result"
         self.assertEqual(render(messages), prompt.replace(expected[-1], "updated final result"))
 
+    def test_loop_advisory_is_bounded_and_switchable(self):
+        from tool_loops import TOOLS
+        from tool_loops import history as fixture
+        def prompt(messages, **opts):
+            body = dict(messages=messages, tools=TOOLS, **opts)
+            text = request("/apply-template", body)["prompt"]
+            counted = request("/v1/mesh/count_tokens", body)["input_tokens"]
+            self.assertEqual(len(request("/tokenize", {"content": text})["tokens"]), counted)
+            return text
+
+        for case in ["pair108", "grep", "sed", "alternating"]:
+            msgs = fixture(case, True)
+            self.assertEqual(prompt(msgs).count("[Server advisory:"), 1)
+            self.assertNotIn("[Server advisory:", prompt(msgs, loop_guard=False))
+            msgs[-1]["content"] = "new results"
+            self.assertNotIn("[Server advisory:", prompt(msgs))
+
     def test_unknown_result(self):
         messages = history(["read", "bash"], [0, 1])
         messages[-1]["tool_call_id"] = "unknown"

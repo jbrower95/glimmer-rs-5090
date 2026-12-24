@@ -135,6 +135,69 @@ __global__ void select64(const __nv_bfloat16 *input, const int *indices_in,
     }
 }
 
+// Two stable sorts over one key per thread. The Kth largest thread maximum
+// is a lower bound on the tile's Kth largest key. Compact all candidates
+// meeting that bound in original order. On a dense tile use the full sort.
+template<int K>
+__global__ void tile_candidates(const __nv_bfloat16* input, int stride, int len,
+                                __nv_bfloat16* out, int* ids) {
+    constexpr int T=256, N=16;
+    int t=threadIdx.x;
+    int row=blockIdx.y;
+    if constexpr (K == 16) { if ((row & 15)==0) return; }
+    int start=(blockIdx.x*T+t)*N;
+    int dst=(row*gridDim.x+blockIdx.x)*K;
+    using MaxSort = cub::BlockRadixSort<__nv_bfloat16,T,1>;
+    using Scan = cub::BlockScan<int,T>;
+    using Small = cub::BlockRadixSort<__nv_bfloat16,T,1,int>;
+    using Large = cub::BlockRadixSort<__nv_bfloat16,T,N,int>;
+    __shared__ union {
+        typename MaxSort::TempStorage max;
+        typename Scan::TempStorage scan;
+        typename Small::TempStorage small;
+        typename Large::TempStorage large;
+        int candidates[T];
+    } tmp;
+    __shared__ float threshold;
+    __nv_bfloat16 keys[N];
+    float vmax=-INFINITY;
+    #pragma unroll
+    for(int j=0;j<N;++j) {
+        keys[j]=start+j<len?input[row*stride+start+j]:__float2bfloat16(-INFINITY);
+        vmax=fmaxf(vmax,__bfloat162float(keys[j]));
+    }
+    __nv_bfloat16 maxima[1]={__float2bfloat16(vmax)};
+    MaxSort(tmp.max).SortDescending(maxima);
+    if (t==K-1) threshold=__bfloat162float(maxima[0]);
+    __syncthreads();
+    int count=0;
+    #pragma unroll
+    for(int j=0;j<N;++j) count+=(start+j<len && __bfloat162float(keys[j])>=threshold);
+    int offset,total;
+    Scan(tmp.scan).ExclusiveSum(count,offset,total);
+    __syncthreads();
+    int id;
+    __nv_bfloat16 v;
+    if (total<=T) {
+        #pragma unroll
+        for(int j=0;j<N;++j)
+            if (start+j<len && __bfloat162float(keys[j])>=threshold) tmp.candidates[offset++]=start+j;
+        __syncthreads();
+        int val[1]={t<total?tmp.candidates[t]:len};
+        __nv_bfloat16 x[1]={t<total?input[row*stride+val[0]]:__float2bfloat16(-INFINITY)};
+        __syncthreads();
+        Small(tmp.small).SortDescending(x,val);
+        id=val[0]; v=x[0];
+    } else {
+        int val[N];
+        #pragma unroll
+        for(int j=0;j<N;++j) val[j]=start+j;
+        Large(tmp.large).SortDescendingBlockedToStriped(keys,val);
+        id=val[0];v=keys[0];
+    }
+    if(t<K) {out[dst+t]=v;ids[dst+t]=id;}
+}
+
 // Sort in bounded groups to avoid a workspace proportional to the context
 // pool or maximum batch size. No allocation or host readback during capture.
 using Sort = cub::DeviceSegmentedRadixSort;
@@ -165,8 +228,8 @@ extern "C" int glimmer_sample(const __nv_bfloat16 *logits, int *out, int rows,
         auto *top = scores + rows * partial;
         auto *indices_tmp = reinterpret_cast<int*>(scores + count);
         auto *ids = indices_tmp + rows * partial;
-        select64<false><<<dim3(tiles, rows), tile_threads, 0, stream>>>(
-            logits, nullptr, stride, vocab, scores, indices_tmp);
+        tile_candidates<64><<<dim3(tiles, rows), tile_threads, 0, stream>>>(
+            logits, stride, vocab, scores, indices_tmp);
         select64<true><<<dim3(1, rows), tile_threads, 0, stream>>>(
             scores, indices_tmp, partial, partial, top, ids);
         draw<<<rows, threads, 0, stream>>>(top, ids, shortlist, params, positions,
@@ -191,5 +254,42 @@ extern "C" int glimmer_sample(const __nv_bfloat16 *logits, int *out, int rows,
         draw<<<count,threads,0,stream>>>(keys, sorted, stride, params, positions,
                                           per_seq, row, mult, cap, out);
     }
+    return cudaGetLastError();
+}
+
+namespace {
+// Merge the 16 best tokens of each tile. Stable token ordering resolves ties.
+__global__ void merge_draft(const __nv_bfloat16* scores,const int* ids,int partial,
+                            float* out_scores,int* out_ids) {
+    int r=blockIdx.x;
+    if ((r&15)==0) return;
+    using Radix=cub::BlockRadixSort<__nv_bfloat16,256,4,int>;
+    __shared__ typename Radix::TempStorage tmp;
+    __nv_bfloat16 keys[4];
+    int indices[4];
+    #pragma unroll
+    for (int j=0;j<4;j++) {
+        int i=threadIdx.x*4+j;
+        keys[j]=i<partial?scores[r*partial+i]:__float2bfloat16(-INFINITY);
+        indices[j]=i<partial?ids[r*partial+i]:0;
+    }
+    Radix(tmp).SortDescendingBlockedToStriped(keys,indices);
+    if (threadIdx.x<16) {
+        out_scores[r*16+threadIdx.x]=__bfloat162float(keys[0]);
+        out_ids[r*16+threadIdx.x]=indices[0];
+    }
+}
+}
+extern "C" int glimmer_draft_select(const __nv_bfloat16* input,int* ids,float* scores,
+    int rows,int vocab,int stride,void* scratch,size_t bytes,cudaStream_t stream) {
+    const int tiles=(vocab+tile_size-1)/tile_size;
+    const int partial=tiles*16;
+    const size_t count=size_t(rows)*partial;
+    if (vocab<16 || partial>1024 || rows>65535 || count*6>bytes)
+        return cudaErrorInvalidValue;
+    auto* values=static_cast<__nv_bfloat16*>(scratch);
+    auto* indices=reinterpret_cast<int*>(values+count);
+    tile_candidates<16><<<dim3(tiles,rows),tile_threads,0,stream>>>(input,stride,vocab,values,indices);
+    merge_draft<<<rows,tile_threads,0,stream>>>(values,indices,partial,scores,ids);
     return cudaGetLastError();
 }

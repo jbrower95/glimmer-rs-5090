@@ -9,6 +9,8 @@ use serde_json::{Map, Value as JsonValue, json};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+mod repeats;
+
 pub struct ChatRenderer {
     template_src: String,
 }
@@ -99,6 +101,7 @@ impl ChatRenderer {
         response_format: Option<&JsonValue>,
         add_generation_prompt: bool,
         forced_opening: Option<&str>,
+        loop_guard: bool,
     ) -> Result<String, String> {
         let mut norm_msgs: Vec<JsonValue> = Vec::with_capacity(messages.len());
         for m in messages {
@@ -145,6 +148,10 @@ impl ChatRenderer {
                 let n = rest.iter().take_while(|m| m["role"] == "tool").count();
                 align_results(calls, &mut rest[..n])?;
             }
+        }
+
+        if loop_guard && tools.is_some() && forced_opening.is_none() {
+            repeats::annotate(&mut norm_msgs);
         }
 
         let effort = match reasoning_effort.unwrap_or("xhigh") {
