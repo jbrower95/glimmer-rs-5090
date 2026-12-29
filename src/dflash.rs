@@ -401,11 +401,11 @@ impl DFlashDrafter {
         }
 
         // Warmup once outside capture
-        self.ingest_taps_body(eng, 0, n, use_w4a4);
+        self.ingest_taps_body(eng, 0, n, use_w4a4, false);
         cuda_check(unsafe { cudaStreamSynchronize(eng.stream) }, "ingest pre-cap sync");
         unsafe {
             cuda_check(cudaStreamBeginCapture(eng.stream, 0), "ingest begin cap");
-            self.ingest_taps_body(eng, 0, n, use_w4a4);
+            self.ingest_taps_body(eng, 0, n, use_w4a4, false);
             let mut g: CudaGraph = std::ptr::null_mut();
             cuda_check(cudaStreamEndCapture(eng.stream, &mut g), "ingest end cap");
             let mut exec: CudaGraphExec = std::ptr::null_mut();
@@ -415,12 +415,15 @@ impl DFlashDrafter {
         }
     }
 
-    fn ingest_taps_body(&self, eng: &GlimmerEngine, tap_row_offset: usize, n: usize, use_w4a4: bool) {
+    fn ingest_taps_body(&self, eng: &GlimmerEngine, tap_row_offset: usize, n: usize, use_w4a4: bool, prefill: bool) {
+        let project = if prefill { glimmer_nvfp4_prefill } else { glimmer_nvfp4_gemm };
+        let padded = if prefill { glimmer_prefill_padded_m } else { glimmer_nvfp4_padded_m };
         let byte_off = tap_row_offset * HIDDEN * 2;
         if use_w4a4 {
             const DF_ACT_SCALE: f32 = 0.02;
             unsafe {
-                let m_pad = glimmer_nvfp4_padded_m(n as i32);
+                let m_pad = if prefill { n.next_multiple_of(128) as i32 } else { padded(n as i32) };
+                let accumulate = if prefill { glimmer_prefill_taps } else { project };
                 for k in 0..5 {
                     glimmer_quantize_bf16_to_nvfp4(
                         eng.d_taps[k].ptr_at(byte_off),
@@ -436,7 +439,7 @@ impl DFlashDrafter {
                         eng.stream,
                     );
                     cuda_check(
-                        glimmer_nvfp4_gemm(
+                        accumulate(
                             n as i32,
                             HIDDEN as i32,
                             HIDDEN as i32,
@@ -478,7 +481,7 @@ impl DFlashDrafter {
         if use_w4a4 {
             const DF_ACT_SCALE: f32 = 0.02;
             unsafe {
-                let m_pad = glimmer_nvfp4_padded_m(n as i32);
+                let m_pad = padded(n as i32);
                 glimmer_quantize_bf16_to_nvfp4(
                     self.d_ctx_norm.ptr,
                     eng.d_act_codes.ptr,
@@ -493,7 +496,7 @@ impl DFlashDrafter {
                     eng.stream,
                 );
                 cuda_check(
-                    glimmer_nvfp4_gemm(
+                    project(
                         n as i32,
                         DFLASH_ALL_KV_DIM as i32,
                         HIDDEN as i32,
@@ -564,7 +567,7 @@ impl DFlashDrafter {
         assert!(n <= 2048);
         eng.d_seq_ids.copy_from_slice_async(seq_ids, eng.stream);
         eng.d_positions.copy_from_slice_async(positions, eng.stream);
-        self.ingest_taps_body(eng, tap_row_offset, n, use_w4a4);
+        self.ingest_taps_body(eng, tap_row_offset, n, use_w4a4, true);
     }
 
     /// Draft a 16-token block in parallel for each of `B` sequences (CUDA-Graphed!).
@@ -1182,7 +1185,7 @@ impl DFlashDrafter {
                     }
                 }
             } else {
-                this.ingest_taps_body(eng, 0, total_m, draft_w4a4);
+                this.ingest_taps_body(eng, 0, total_m, draft_w4a4, false);
             }
         };
 

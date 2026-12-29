@@ -58,6 +58,22 @@ int main() {
             CUDA_CHECK(cudaGetLastError());
             CUDA_CHECK(cudaMemcpy(ring ? got.data() : ref.data(), out,
                 ref.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            // Replay the same tail with a different first query in each
+            // warp. Sliding attention must group the same absolute K rows.
+            for (int cut : {1, 7, 15, 17, 31, 63}) {
+                if (cut >= count) continue;
+                if (glimmer_gqa_prefill_flash(q + cut * GLIMMER_Q_DIM, k, v, ks, vs,
+                        out, 0, count - cut, pos + cut, cap, window, ring, 1, nullptr)) return 1;
+                CUDA_CHECK(cudaGetLastError());
+                std::vector<uint16_t> tail((count - cut) * GLIMMER_Q_DIM);
+                CUDA_CHECK(cudaMemcpy(tail.data(), out, tail.size() * sizeof(uint16_t),
+                                       cudaMemcpyDeviceToHost));
+                if (!std::equal(tail.begin(), tail.end(), ref.begin() + cut * GLIMMER_Q_DIM)) {
+                    fprintf(stderr, "Suffix mismatch pos=%d rows=%d cut=%d ring=%d\n",
+                            pos, count, cut, ring);
+                    return 1;
+                }
+            }
         }
         if (ref != got) {
             fprintf(stderr, "Prefill mismatch at position %d with %d rows\n", pos, count);
