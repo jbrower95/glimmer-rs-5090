@@ -502,7 +502,7 @@ __device__ __forceinline__ void load_kv_tile64_fa2(
     const __half* __restrict__ k_scales,
     const __half* __restrict__ v_scales,
     int seq, int kv_h, int kv_cap, int is_ring,
-    int kt, int tlen
+    int kt, int tlen, int skip = 0
 ) {
     if constexpr (KV_IS_INT8 == 0) {
         constexpr int ITERS = 1024 / NTHREADS; // 4 for 256t, 2 for 512t
@@ -513,7 +513,7 @@ __device__ __forceinline__ void load_kv_tile64_fa2(
             const int v = idx & 15;
             uint4* dst_k = reinterpret_cast<uint4*>(s_K + t * FA2_STRIDE + v * 8);
             uint4* dst_v = reinterpret_cast<uint4*>(s_V + t * FA2_STRIDE + v * 8);
-            if (t < tlen) {
+            if (t >= skip && t < tlen) {
                 int k_pos = kt + t;
                 int slot_pos = is_ring ? (k_pos % kv_cap) : k_pos;
                 size_t base = (((size_t)seq * (size_t)kv_cap + (size_t)slot_pos) * 2 + (size_t)kv_h) * 16 + v;
@@ -535,7 +535,7 @@ __device__ __forceinline__ void load_kv_tile64_fa2(
             const int grp = v >> 2;  // 0 or 1
             __half* dk = s_K + t * FA2_STRIDE + v * 16;
             __half* dv = s_V + t * FA2_STRIDE + v * 16;
-            if (t < tlen) {
+            if (t >= skip && t < tlen) {
                 int k_pos = kt + t;
                 int slot_pos = is_ring ? (k_pos % kv_cap) : k_pos;
                 size_t base = (((size_t)seq * (size_t)kv_cap + (size_t)slot_pos) * 2 + (size_t)kv_h) * 8 + v;
@@ -1288,9 +1288,14 @@ __global__ void __launch_bounds__(256, 2) gqa_prefill_flash_kernel(
     const int ld_v_row_off = (((lane >> 3) & 1) << 3) + (lane & 7);
     const int ld_v_col_off = (lane >> 4) << 3;
 
-    for (int kt = min_k; kt < max_k; kt += FA2_TK) {
+    // Group keys by absolute position. Starting the first reduction at
+    // the chunk-relative window edge changes FP16 rounding on a cache hit.
+    // Zero lanes before the window without reading expired ring cells.
+    const int aligned = min_k - min_k % FA2_TK;
+    for (int kt = aligned; kt < max_k; kt += FA2_TK) {
         const int tlen = min(FA2_TK, max_k - kt);
-        load_kv_tile64_fa2<KV_IS_INT8, 256>(s_K, s_V, k_cache, v_cache, k_scales, v_scales, seq, kv_h, kv_cap, is_ring, kt, tlen);
+        load_kv_tile64_fa2<KV_IS_INT8, 256>(s_K, s_V, k_cache, v_cache, k_scales, v_scales,
+            seq, kv_h, kv_cap, is_ring, kt, tlen, max(0, min_k - kt));
         __syncthreads();
 
         uint32_t Sh[8][2];

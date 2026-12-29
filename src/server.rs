@@ -173,8 +173,20 @@ fn unix_now() -> u64 {
         .as_secs()
 }
 
+// Also the extra history retained by the target sliding ring.
+const PREFILL_ROWS: usize = 4096;
+// A verification writes all physical rows, even the siblings rejected
+// before release. Leave room for those cells past the transcript.
+const MAX_REPLAY: usize = PREFILL_ROWS - TREE_ROWS;
+
 #[derive(Default)]
 struct SlotCache {
+    // Only rows originating in prefill are canonical input for another request.
+    prompt_rows: usize,
+    // Exclusive end of committed draft taps, including unreported rows.
+    tap_end: usize,
+    // Earliest replay position whose target attention window is still intact.
+    replay_floor: usize,
     // Only a base slot owns the prefix stored across this many slots.
     span: usize,
     tokens: Vec<i32>,
@@ -413,28 +425,26 @@ fn common_prefix_len(a: &[i32], b: &[i32]) -> usize {
 }
 
 impl SlotCache {
-    // The GPU commits a whole verified prefix before the host observes a
-    // cutoff or disconnect. If unreported rows wrapped the draft ring,
-    // a future exact append can need taps that are already gone.
     fn release(&mut self, processed: usize) {
-        if processed > crate::dflash::DFLASH_WINDOW && processed > self.tokens.len() {
-            *self = Self::default();
-        } else {
-            self.in_use = false;
-        }
+        // A cutoff can hide the end of a verified block from the transcript.
+        // A shorter request rebuilds its own draft tail, but cannot recover
+        // target rows overwritten by a previous longer request.
+        self.tap_end = processed;
+        self.replay_floor = self.replay_floor.max(processed.saturating_sub(MAX_REPLAY));
+        self.in_use = false;
     }
 
     fn reusable_prefix(&self, prompt: &[i32]) -> usize {
-        let prev = self.tokens.len();
-        let matched = common_prefix_len(&self.tokens, prompt);
-        // Long histories are safe only for exact appends. The last emitted
-        // token may still be the unprocessed anchor. Replay it even when
-        // the prompt extends the entire transcript. Keep the transcript
-        // intact for retry drafts, and always prefill at least one row.
-        if prev > crate::engine::SLIDING_WINDOW && matched != prev {
-            return 0;
+        // Only prefill rows are canonical. Tool serialization and omission of
+        // reasoning can change the entire decoded suffix without changing them.
+        let limit = self.prompt_rows.min(prompt.len().saturating_sub(1));
+        let mut reuse = common_prefix_len(&self.tokens, &prompt[..limit]);
+        if self.tap_end > crate::dflash::DFLASH_WINDOW && prompt.len() < self.tap_end {
+            // A shorter tail reaches behind the oldest retained draft tap.
+            // Re-ingest that whole window, never the overwritten taps.
+            reuse = reuse.min(prompt.len().saturating_sub(crate::dflash::DFLASH_WINDOW));
         }
-        matched.min(prev.saturating_sub(1)).min(prompt.len().saturating_sub(1))
+        if reuse < self.replay_floor { 0 } else { reuse }
     }
 }
 
@@ -499,21 +509,26 @@ fn allocate_slots(slots: &mut [SlotCache], prompt: &[i32], span: usize) -> Optio
     if span > n {
         return None;
     }
+    // Compare all available bases before claiming any continuation cells.
+    let mut best = None;
     for base in 0..=(n - span) {
-        if (base..base + span).all(|i| !slots[i].in_use) {
-            let valid_reuse = slots[base].reusable_prefix(prompt);
-            claim_slots(slots, base, span);
-            return Some((base, valid_reuse));
+        if slots[base..base + span].iter().all(|s| !s.in_use) {
+            let reuse = slots[base].reusable_prefix(prompt);
+            if best.is_none_or(|(_, previous)| reuse > previous) {
+                best = Some((base, reuse));
+            }
         }
     }
-    None
+    let (base, reuse) = best?;
+    claim_slots(slots, base, span);
+    Some((base, reuse))
 }
 
 fn load_gpu_runtime(
     mf: &BasaltMmap,
     cfg: &ServerConfig,
 ) -> Result<(GlimmerEngine, DFlashDrafter), String> {
-    let mut eng = GlimmerEngine::load(mf, cfg.slots, cfg.slot_global_ctx, true, 4096)?;
+    let mut eng = GlimmerEngine::load(mf, cfg.slots, cfg.slot_global_ctx, true, PREFILL_ROWS)?;
     let mut df = DFlashDrafter::load(mf, cfg.slots, cfg.slots)?;
     // Warm up B=1 Mega-Graph for both <256 and >=256 split buckets so first request has zero capture latency!
     let warm_short = vec![
@@ -694,6 +709,10 @@ fn engine_worker_loop(
                     0
                 };
                 slots[base_slot].allow_retry = allow_retry;
+                if reuse_len == 0 {
+                    slots[base_slot].replay_floor = 0;
+                }
+                slots[base_slot].prompt_rows = req.prompt_ids.len();
                 slots[base_slot].tokens.clear();
                 slots[base_slot].tokens.extend_from_slice(&req.prompt_ids);
 
@@ -731,7 +750,8 @@ fn engine_worker_loop(
                 };
                 act.push_token(&tok, first_tok, &mut slots[base_slot].tokens);
                 if act.finished.is_some() {
-                    for s in base_slot..base_slot + span {
+                    slots[base_slot].release(act.cur_pos);
+                    for s in base_slot + 1..base_slot + span {
                         slots[s].in_use = false;
                     }
                     metrics.in_flight.fetch_sub(1, Ordering::SeqCst);
@@ -2262,20 +2282,25 @@ mod tests {
 
     #[test]
     fn early_exit_cannot_retain_a_prefix_with_overwritten_draft_taps() {
-        for (visible, processed, keep) in [
-            (2048, 2062, false), // length after two tokens
-            (2047, 2062, false), // receiver disappeared
-            (4096, 4108, false), // exact append can also need lost taps
-            (2040, 2048, true),  // surplus, no wrap
-            (4096, 4095, true),  // ordinary append
+        for (visible, processed, expected) in [
+            (2048, 2062, 1), // length after two tokens
+            (2047, 2062, 0), // receiver disappeared
+            (4096, 4108, 2049), // exact append can also need lost taps
+            (2040, 2048, 2039),  // surplus, no wrap
+            (4096, 4095, 4095),  // ordinary append
         ] {
             let mut slots = [SlotCache::default()];
             let mut ids = vec![42; visible];
             assert_eq!(allocate_slots(&mut slots, &ids, 1), Some((0, 0)));
             slots[0].tokens = ids.clone();
+            slots[0].prompt_rows = visible - 1;
             slots[0].release(processed);
             ids.push(43);
-            let expected = if keep { visible - 1 } else { 0 };
+            if processed > crate::dflash::DFLASH_WINDOW && ids.len() < processed {
+                // Target KV before the new tail can survive, but not a single
+                // overwritten draft tap may be used to complete that tail.
+                assert!(expected == 0 || ids.len() - expected >= crate::dflash::DFLASH_WINDOW);
+            }
             assert_eq!(allocate_slots(&mut slots, &ids, 1), Some((0, expected)));
         }
     }
@@ -2320,10 +2345,87 @@ mod tests {
     }
 
     #[test]
+    fn reserialized_chat_reuses_only_the_prefilled_rows_even_after_cutoff() {
+        for n in [8139, 121329] {
+            for generated in [14, 32, 105] {
+                let mut slot = SlotCache {
+                    tokens: vec![1; n + generated], prompt_rows: n, ..Default::default()
+                };
+                // The last window may have committed beyond a capped reply.
+                slot.release(n + generated + 12);
+                for delta in [187, 264, 411] {
+                    let mut next = vec![1; n + delta];
+                    next[n] = 2;
+                    assert_eq!(slot.reusable_prefix(&next), n);
+                    next[n - 82] = 3;
+                    assert_eq!(slot.reusable_prefix(&next), n - 82);
+                    next[n - MAX_REPLAY] = 4;
+                    assert_eq!(slot.reusable_prefix(&next), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_long_input_rebuilds_the_draft_tail_without_stale_target_rows() {
+        let n = 8139;
+        let mut slot = SlotCache {
+            tokens: vec![1; n + 32], prompt_rows: n, ..Default::default()
+        };
+        slot.release(n + 44);
+        let input = vec![1; n];
+        assert_eq!(slot.reusable_prefix(&input), n - crate::dflash::DFLASH_WINDOW);
+        let shorter = &input[..n - 1500];
+        assert_eq!(slot.reusable_prefix(shorter), shorter.len() - crate::dflash::DFLASH_WINDOW);
+        // Shrinking twice cannot bring overwritten target KV back into existence.
+        slot.tokens.truncate(shorter.len());
+        slot.prompt_rows = shorter.len();
+        slot.release(shorter.len());
+        assert_eq!(slot.reusable_prefix(&input[..n - 2500]), 0);
+    }
+
+    #[test]
+    fn multi_slot_affinity_selects_longest_available_valid_prefix() {
+        let mut slots: [SlotCache; 6] = Default::default();
+        let mut next = vec![7; 121740];
+        for (base, rows) in [(1, 120000), (3, 121329)] {
+            slots[base] = SlotCache {
+                prompt_rows: rows, tokens: vec![7; rows + 14], span: 2, ..Default::default()
+            };
+            slots[base].release(rows + 13);
+        }
+        next[121329] = 9;
+        assert_eq!(allocate_slots(&mut slots, &next, 2), Some((3, 121329)));
+        assert_eq!(allocate_slots(&mut slots, &next, 2), Some((1, 120000)));
+        assert_eq!(allocate_slots(&mut slots, &next, 2), None);
+    }
+
+    #[test]
+    fn generated_suffix_is_replayed_from_the_last_prefill_boundary() {
+        for (prompt_rows, generated, expected) in [
+            (200, 128, 200), (1900, 148, 1900), (2000, 130, 2000),
+            (5000, MAX_REPLAY, 5000), (5000, MAX_REPLAY + 1, 0),
+            (70000, 180, 70000),
+        ] {
+            let n = prompt_rows + generated;
+            let mut slot = SlotCache {
+                tokens: vec![4; n], prompt_rows, ..Default::default()
+            };
+            slot.release(n);
+            let mut next = vec![4; n + 20];
+            assert_eq!(slot.reusable_prefix(&next), expected);
+            next[n - 1] = 3;
+            assert_eq!(slot.reusable_prefix(&next), expected);
+            assert_eq!(slot.tokens.len(), n);
+        }
+    }
+
+    #[test]
     fn append_replays_anchor_but_preserves_committed_prefix() {
         for (n, span) in [(8, 1), (4096, 1), (70000, 2)] {
             let mut slots = [SlotCache::default(), SlotCache::default()];
             slots[0].tokens = vec![4; n];
+            slots[0].prompt_rows = n - 1;
             slots[0].span = span;
             let mut next = slots[0].tokens.clone();
             next.extend_from_slice(&[5, 6]);
@@ -2339,6 +2441,7 @@ mod tests {
         let mut base = vec![101; 70000];
         assert_eq!(allocate_slots(&mut slots, &base, 2), Some((0, 0)));
         slots[0].tokens = base.clone();
+        slots[0].prompt_rows = base.len() - 1;
         slots[0].in_use = false;
         slots[1].in_use = false;
         slots[3].tokens = vec![12, 13];
@@ -2357,12 +2460,14 @@ mod tests {
             SlotCache {
                 tokens: vec![1, 2, 3, 4, 5],
                 hot_prefix: 4,
+                prompt_rows: 4,
                 ..Default::default()
             },
             SlotCache::default(),
         ];
         assert_eq!(allocate_slots(&mut slots, &[1, 2, 7, 8], 1), Some((1, 0)));
         slots[1].tokens = vec![1, 2, 7, 8, 9];
+        slots[1].prompt_rows = 4;
         slots[1].in_use = false;
         assert_eq!(allocate_slots(&mut slots, &[1, 2, 6, 7], 1), Some((1, 2)));
         assert_eq!(allocate_slots(&mut slots, &[1, 2, 6, 7], 1), Some((0, 2)));

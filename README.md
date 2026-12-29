@@ -363,9 +363,17 @@ free slot. A different request sharing fewer than 256 tokens can use an
 empty slot instead. On equal prefix matches, the server prefers to keep
 the repeated prompt. This never reserves capacity or skips generation.
 
-For short prefills of up to 256 rows, the attention output projection
-prefers a single cuBLASLt reduction when available. This limits rounding
-differences between runs that can affect which guesses the target accepts.
+For a multi-slot request, the server checks all free contiguous spans for
+the longest usable prefix. Only matching rows from the previous input are
+eligible. The server processes the assistant's generated suffix again as
+input, so a client can omit reasoning or reserialize a tool call without
+losing the unchanged history. In `timings`, `cache_n` counts reused rows and
+`prompt_n` counts newly processed rows.
+
+Prefill uses separate projection choices for the target and draft model.
+It prefers unsplit reductions, accumulates draft features in fixed 128-row
+tiles and groups sliding attention keys by absolute position. These choices
+limit rounding differences when a cache hit changes the prefill chunk size.
 
 ### Verification cache for repeated prefixes
 
@@ -435,10 +443,16 @@ non-wrapping storage independently of sampled text.
 ### Draft cache after interrupted output
 
 A verification window can commit more rows than the client receives.
-If those additional rows wrap the 2,048-token draft ring, discard the slot
-history before reuse. On an idle server, run `python3 tests/draft_wrap.py`
-to exercise a two-token limit on each side of the wrap boundary. The test
-checks that the safe prefix is still reused and the overwritten one is not.
+The server tracks the GPU's actual position. If a shorter prompt needs
+draft entries that have already wrapped, the server rebuilds its last
+2,048 rows. Target attention also needs an intact window before the replay.
+The server falls back to a full prefill when that history is unavailable.
+
+On an idle server, run the following checks.
+
+- `python3 tests/draft_wrap.py` covers interrupted output and generated continuations across the wrap boundary.
+- `python3 tests/chat_prefix.py` alternates tool results and user messages, then repeats the final input.
+- `python3 tests/prefix_reuse.py` compares seeded outputs after full, partial and repeated prefills.
 
 ### Tool-loop regression checks
 

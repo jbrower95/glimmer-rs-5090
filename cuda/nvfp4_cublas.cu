@@ -7,6 +7,10 @@
 
 extern "C" {
 int glimmer_nvfp4_m16_tc_init();
+int glimmer_nvfp4_m16_tc_gemm_ex(
+    int M, int N, int K, const void* W_codes, const void* W_scales,
+    const void* A_codes, const void* A_scales, void* Y_bf16,
+    float alpha, const float* d_alpha, float beta, int bn, int split_k, cudaStream_t stream);
 int glimmer_nvfp4_m16_tc_gemm(
     int M, int N, int K,
     const void* W_codes, const void* W_scales,
@@ -25,7 +29,7 @@ namespace {
 
 struct GemmKey {
     int N, K, M;
-    int mode; // 0 = NVFP4 W4A4 -> BF16, 1 = BF16 x BF16 -> BF16
+    int mode; // 0 = NVFP4, 1 = BF16, 2 = NVFP4 prefill with sequential K
     bool operator==(const GemmKey& o) const { return N == o.N && K == o.K && M == o.M && mode == o.mode; }
 };
 
@@ -36,6 +40,14 @@ struct GemmKeyHash {
     }
 };
 
+bool unsplit(const cublasLtMatmulHeuristicResult_t& h) {
+    int split = 0;
+    size_t bytes = 0;
+    return h.state == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulAlgoConfigGetAttribute(&h.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
+            &split, sizeof(split), &bytes) == CUBLAS_STATUS_SUCCESS && split == 1;
+}
+
 // The short attention output projection has a small reduction dimension.
 // Timing noise between split and unsplit variants can change rounding
 // enough to perturb subsequent greedy decoding. Prefer the first unsplit
@@ -43,11 +55,7 @@ struct GemmKeyHash {
 int short_projection(const GemmKey& key, const cublasLtMatmulHeuristicResult_t* heur, int count) {
     if (key.M > 256 || key.K != 4096 || key.N != 6656) return -1;
     for (int i = 0; i < count; ++i) {
-        int split = 0;
-        size_t bytes = 0;
-        if (heur[i].state == CUBLAS_STATUS_SUCCESS &&
-            cublasLtMatmulAlgoConfigGetAttribute(&heur[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
-                &split, sizeof(split), &bytes) == CUBLAS_STATUS_SUCCESS && split == 1) return i;
+        if (unsplit(heur[i])) return i;
     }
     return -1;
 }
@@ -158,6 +166,13 @@ int glimmer_cublas_init() {
     return 0;
 }
 
+// The 64-row cuBLASLt tile can round even a nominally unsplit projection
+// differently. Use the same 128-row packing for short prefill chunks.
+// Input codes, output and scales must all have room for the padded rows.
+int glimmer_prefill_padded_m(int M) {
+    return M > 32 && M <= 64 ? 128 : nvfp4_pad_m(M);
+}
+
 int glimmer_nvfp4_padded_m(int M) {
     return nvfp4_pad_m(M);
 }
@@ -168,7 +183,7 @@ int glimmer_nvfp4_padded_m(int M) {
 //   W_codes: [N, K/2] uint8 E2M1, W_scales: swizzled 128x4 UE4M3 tiles (N * K/16 bytes)
 //   X_codes: [M_pad, K/2] uint8 E2M1, X_scales: swizzled 128x4 UE4M3 tiles (align128(M_pad) * K/16 bytes)
 //   alpha = x_tensor_scale * w_tensor_scale (float32)
-int glimmer_nvfp4_gemm(
+static int nvfp4_project(bool prefill,
     int M, int N, int K,
     const void* W_codes, const void* W_scales,
     const void* X_codes, const void* X_scales,
@@ -178,6 +193,11 @@ int glimmer_nvfp4_gemm(
 ) {
     g_cublas.init();
     if (M >= 1 && M <= 32 && (N & 63) == 0 && (K & 63) == 0) {
+        if (prefill) {
+            return glimmer_nvfp4_m16_tc_gemm_ex(
+                M, N, K, W_codes, W_scales, X_codes, X_scales, Y_bf16,
+                alpha, nullptr, beta, 64, 1, stream);
+        }
         return glimmer_nvfp4_m16_tc_gemm(
             M, N, K, W_codes, W_scales, X_codes, X_scales, Y_bf16, alpha, beta, stream
         );
@@ -188,7 +208,7 @@ int glimmer_nvfp4_gemm(
     const bool exact_rows = beta == 0.f && K == 6656 &&
         ((N == 39936 && (M == 48 || M == 80)) ||
          (N == 202112 && (M == 48 || M == 80 || M == 96 || M == 112)));
-    const int M_eff = exact_rows ? M : nvfp4_pad_m(M);
+    const int M_eff = prefill ? glimmer_prefill_padded_m(M) : (exact_rows ? M : nvfp4_pad_m(M));
 
     cublasLtMatmulDesc_t desc;
     cublasLtMatrixLayout_t layA, layB, layC;
@@ -206,7 +226,7 @@ int glimmer_nvfp4_gemm(
     cublasLtMatrixLayoutCreate(&layB, CUDA_R_4F_E2M1, K, M_eff, K);
     cublasLtMatrixLayoutCreate(&layC, CUDA_R_16BF, N, M_eff, N);
 
-    GemmKey key{N, K, M_eff, 0};
+    GemmKey key{N, K, M_eff, prefill ? 2 : 0};
     CachedAlgo cached;
     {
         std::lock_guard<std::mutex> lk(g_cublas.mu);
@@ -220,9 +240,24 @@ int glimmer_nvfp4_gemm(
         cublasLtMatmulPreference_t pref;
         cublasLtMatmulPreferenceCreate(&pref);
         cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &g_cublas.ws_bytes, sizeof(g_cublas.ws_bytes));
+        // Splitting K rounds the same prefix differently depending on which
+        // rows happened to be cached. Ask for sequential dot products up
+        // front. A short down projection can have 32 split results in a row.
+        if (prefill) {
+            const uint32_t mask = CUBLASLT_REDUCTION_SCHEME_NONE;
+            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
+                                                &mask, sizeof(mask));
+        }
         cublasLtMatmulHeuristicResult_t heur[32];
         int returned = 0;
         cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(g_cublas.lt, desc, layA, layB, layC, layC, pref, 32, heur, &returned);
+        if (prefill && (st != CUBLAS_STATUS_SUCCESS || returned == 0)) {
+            // Preserve inference on drivers without a matching heuristic.
+            const uint32_t mask = CUBLASLT_REDUCTION_SCHEME_MASK;
+            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
+                                                &mask, sizeof(mask));
+            st = cublasLtMatmulAlgoGetHeuristic(g_cublas.lt, desc, layA, layB, layC, layC, pref, 32, heur, &returned);
+        }
         cublasLtMatmulPreferenceDestroy(pref);
         if (st != CUBLAS_STATUS_SUCCESS || returned == 0) {
             fprintf(stderr, "cublasLt NVFP4 heuristic failed for M=%d N=%d K=%d (st=%d ret=%d)\n", M_eff, N, K, (int)st, returned);
@@ -233,7 +268,13 @@ int glimmer_nvfp4_gemm(
         // L2-COLD online autotune across top heuristics + Split-K ONLY when NOT capturing a CUDA graph
         cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
         cudaStreamIsCapturing(stream, &cap_st);
-        const int preferred = short_projection(key, heur, returned);
+        int preferred = short_projection(key, heur, returned);
+        if (prefill) {
+            preferred = 0;
+            for (int i = 0; i < returned; ++i) {
+                if (unsplit(heur[i])) { preferred = i; break; }
+            }
+        }
         cublasLtMatmulAlgo_t best_algo = heur[preferred >= 0 ? preferred : 0].algo;
         if (preferred < 0 && cap_st == cudaStreamCaptureStatusNone && beta == 0.0f) {
             bool try_sk = (M_eff <= 128 && N <= 10240);
@@ -289,6 +330,51 @@ int glimmer_nvfp4_gemm(
     if (st != CUBLAS_STATUS_SUCCESS) {
         fprintf(stderr, "cublasLtMatmul NVFP4 failed st=%d (M=%d N=%d K=%d)\n", (int)st, M_eff, N, K);
         return (int)st;
+    }
+    return 0;
+}
+
+int glimmer_nvfp4_gemm(
+    int M, int N, int K,
+    const void* W_codes, const void* W_scales,
+    const void* X_codes, const void* X_scales,
+    void* Y_bf16,
+    float alpha, float beta,
+    cudaStream_t stream
+) {
+    return nvfp4_project(false, M, N, K, W_codes, W_scales, X_codes, X_scales, Y_bf16, alpha, beta, stream);
+}
+
+int glimmer_nvfp4_prefill(
+    int M, int N, int K,
+    const void* W_codes, const void* W_scales,
+    const void* X_codes, const void* X_scales,
+    void* Y_bf16,
+    float alpha, float beta,
+    cudaStream_t stream
+) {
+    return nvfp4_project(true, M, N, K, W_codes, W_scales, X_codes, X_scales, Y_bf16, alpha, beta, stream);
+}
+
+// DFlash sums five projections with beta=1 after the first. Even unsplit
+// algorithms can round the multiply/add differently across M. Keep the
+// same epilogue by always processing complete 128-row scale tiles.
+// Both the zero-padded input and output have ceil(M/128)*128 rows.
+int glimmer_prefill_taps(
+    int M, int N, int K,
+    const void* W_codes, const void* W_scales,
+    const void* X_codes, const void* X_scales,
+    void* Y_bf16,
+    float alpha, float beta,
+    cudaStream_t stream
+) {
+    for (int row = 0; row < M; row += 128) {
+        const auto* codes = static_cast<const uint8_t*>(X_codes) + size_t(row) * K / 2;
+        const auto* scales = static_cast<const uint8_t*>(X_scales) + size_t(row) * K / 16;
+        auto* out = static_cast<__nv_bfloat16*>(Y_bf16) + size_t(row) * N;
+        int rc = nvfp4_project(true, 128, N, K, W_codes, W_scales, codes, scales, out,
+                               alpha, beta, stream);
+        if (rc != 0) return rc;
     }
     return 0;
 }

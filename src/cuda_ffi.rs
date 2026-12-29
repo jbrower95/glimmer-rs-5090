@@ -92,6 +92,35 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
 
+    pub fn glimmer_prefill_padded_m(m: i32) -> i32;
+    pub fn glimmer_nvfp4_prefill(
+        m: i32,
+        n: i32,
+        k: i32,
+        w_codes: *const c_void,
+        w_scales: *const c_void,
+        x_codes: *const c_void,
+        x_scales: *const c_void,
+        y_bf16: *mut c_void,
+        alpha: f32,
+        beta: f32,
+        stream: CudaStream,
+    ) -> i32;
+
+    pub fn glimmer_prefill_taps(
+        m: i32,
+        n: i32,
+        k: i32,
+        w_codes: *const c_void,
+        w_scales: *const c_void,
+        x_codes: *const c_void,
+        x_scales: *const c_void,
+        y_bf16: *mut c_void,
+        alpha: f32,
+        beta: f32,
+        stream: CudaStream,
+    ) -> i32;
+
     pub fn glimmer_nvfp4_gemm_dev_alpha(
         m: i32,
         n: i32,

@@ -453,11 +453,15 @@ impl GlimmerEngine {
         capture_taps: bool,
         layers: std::ops::Range<usize>,
     ) {
+        let project = if is_prefill_single { glimmer_nvfp4_prefill } else { glimmer_nvfp4_gemm };
         let use_attn_w4a4 = prec == PrecisionMode::FullW4A4;
         let use_mlp_w4a4 = prec == PrecisionMode::FullW4A4 || prec == PrecisionMode::HybridMlpFp4;
         let kv_int8 = if self.kv_is_int8 { 1 } else { 0 };
         const ATTN_ACT_SCALE: f32 = 0.02;
-        let m_pad = unsafe { glimmer_nvfp4_padded_m(m as i32) };
+        let m_pad = unsafe {
+            if is_prefill_single { glimmer_prefill_padded_m(m as i32) }
+            else { glimmer_nvfp4_padded_m(m as i32) }
+        };
 
         // Later ranges resume with the packed input from the preceding fused norm.
         if layers.start == 0 {
@@ -502,7 +506,7 @@ impl GlimmerEngine {
             if use_attn_w4a4 {
                 unsafe {
                     cuda_check(
-                        glimmer_nvfp4_gemm(
+                        project(
                             m as i32,
                             QGKV_DIM as i32,
                             HIDDEN as i32,
@@ -642,7 +646,7 @@ impl GlimmerEngine {
                         );
                     }
                     cuda_check(
-                        glimmer_nvfp4_gemm(
+                        project(
                             m as i32,
                             HIDDEN as i32,
                             Q_DIM as i32,
@@ -692,7 +696,7 @@ impl GlimmerEngine {
                         self.stream,
                     );
                     cuda_check(
-                        glimmer_nvfp4_gemm(
+                        project(
                             m as i32,
                             (2 * FFN) as i32,
                             HIDDEN as i32,
@@ -741,7 +745,7 @@ impl GlimmerEngine {
                         self.stream,
                     );
                     cuda_check(
-                        glimmer_nvfp4_gemm(
+                        project(
                             m as i32,
                             HIDDEN as i32,
                             FFN as i32,
